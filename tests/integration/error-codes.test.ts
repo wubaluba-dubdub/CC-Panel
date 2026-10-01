@@ -204,6 +204,12 @@ describe('the code set is closed', () => {
       // looser pattern, because a looser pattern would stop catching a real second spelling.
       'services/audit.service.ts',
       'services/telegram.transport.ts',
+      // The file service declares its own closed `FileErrorCode` set (M2.3 P2, exported for
+      // P3 to map onto HTTP), which deliberately overlaps this enum on `not_found` and
+      // `too_large` — the two are the same answer in both vocabularies. Not a second enum:
+      // the union is the declaration, every other literal in that file is a key of a
+      // `Record<FileErrorCode, …>` the compiler forces to be exhaustive, or a throw site.
+      'services/files.service.ts',
     ]);
 
     const offenders: string[] = [];

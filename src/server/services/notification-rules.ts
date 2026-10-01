@@ -157,6 +157,19 @@ export const NOTIFICATION_RULES = {
   [AuditEvent.ResourceThresholdCleared]: null,
   [AuditEvent.ResourceOomKill]: null,
   [AuditEvent.UncleanRestart]: null,
+  // ── The file browser's five, and all five are silent ────────────────────────
+  //
+  // Decision (M2.3 P2): file events never notify Telegram; downloads are recorded,
+  // not pushed. Each row exists for "what happened to this workspace, and when" —
+  // answered from the audit log — while the message would be a headline plus a time
+  // for an action the operator is performing on the screen as they perform it.
+  // A rename or a delete still leaves a row, so an unexplained one is discoverable
+  // an hour later; that is the whole point of an append-only log.
+  [AuditEvent.FileDownloaded]: null,
+  [AuditEvent.FileWritten]: null,
+  [AuditEvent.FileRenamed]: null,
+  [AuditEvent.FileDeleted]: null,
+  [AuditEvent.FileUploaded]: null,
 } satisfies Record<AuditEventName, AlertRule | null>;
 
 /**

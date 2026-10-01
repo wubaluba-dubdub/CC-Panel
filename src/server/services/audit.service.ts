@@ -48,6 +48,11 @@ export const AuditEvent = {
   ProjectUpdated: 'project.updated',
   ProjectDeleted: 'project.deleted',
   ProjectCreateRefused: 'project.create_refused',
+  FileDownloaded: 'file.downloaded',
+  FileWritten: 'file.written',
+  FileRenamed: 'file.renamed',
+  FileDeleted: 'file.deleted',
+  FileUploaded: 'file.uploaded',
 } as const satisfies Record<string, AuditEventName>;
 
 export type { AuditEventName, AuditOutcome } from '../../shared/types.js';
@@ -271,6 +276,18 @@ export class AuditService {
    */
   setObserver(observer: AuditObserver | null): void {
     this.#observer = observer;
+  }
+
+  /**
+   * The metadata rules, without writing a row: base-path elision, the primitive
+   * check, and the credential-shape scan that throws.
+   *
+   * Exposed for the file service, which must know — **before** it renames or
+   * unlinks anything — that the metadata it is about to audit would be accepted
+   * by {@link write}. Same rules, same throw, no side effect.
+   */
+  validateMeta(meta: Readonly<Record<string, unknown>>): Record<string, AuditMetaValue> {
+    return this.#normaliseMeta(meta);
   }
 
   /**

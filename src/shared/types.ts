@@ -608,6 +608,11 @@ export const AUDIT_EVENTS = [
   'project.updated',
   'project.deleted',
   'project.create_refused',
+  'file.downloaded',
+  'file.written',
+  'file.renamed',
+  'file.deleted',
+  'file.uploaded',
 ] as const;
 
 /** Every audit event the panel can write. Derived from `AUDIT_EVENTS`. */
