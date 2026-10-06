@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { closeDb, getDb, initDb } from '../../src/server/db.js';
 import { initCrypto, resetCrypto } from '../../src/server/crypto.js';
 import { AuditEvent, AuditMetaError, AuditService } from '../../src/server/services/audit.service.js';
-import { BINARY_SNIFF_BYTES, EDITOR_MAX_BYTES, FileError, type FileErrorCode, FilesService, LIST_PAGE_SIZE, NEW_DIR_MODE, NEW_FILE_MODE } from '../../src/server/services/files.service.js';
+import { BINARY_SNIFF_BYTES, EDITOR_MAX_BYTES, FileError, type FileErrorCode, FilesService, LIST_PAGE_SIZE, NEW_DIR_MODE, NEW_FILE_MODE, fileErrorForErrno } from '../../src/server/services/files.service.js';
 import { NOTIFICATION_RULES, ruleFor } from '../../src/server/services/notification-rules.js';
 import { ProjectStoreService } from '../../src/server/services/project-store.service.js';
 import { ProjectsRepository } from '../../src/server/services/projects.service.js';
@@ -109,6 +109,34 @@ describe('the exported contract', () => {
       expect(Object.hasOwn(NOTIFICATION_RULES, event), event).toBe(true);
       expect(ruleFor(event), event).toBeNull();
     }
+  });
+
+  /**
+   * P3 item 5. One test per errno: each of these four says something about the
+   * *volume*, and until now each was laundered into `outside_root` — a path refusal
+   * for a full disk, which is the one thing it is not. `io_failed` is the code P3
+   * maps to 507 and reports to the operator without a path in the body.
+   */
+  describe('the storage errnos map to io_failed', () => {
+    function expectStorageErrno(errno: string): void {
+      expect(fileErrorForErrno(errno), errno).toBe('io_failed');
+      const failure = new FileError(fileErrorForErrno(errno)!);
+      expect(failure.message, errno).toBe('storage error');
+      expect(failure.code, errno).toBe('io_failed');
+    }
+
+    it('ENOSPC — the volume is full', () => expectStorageErrno('ENOSPC'));
+    it('EDQUOT — the quota is exhausted', () => expectStorageErrno('EDQUOT'));
+    it('EIO — the device reported an I/O error', () => expectStorageErrno('EIO'));
+    it('EROFS — the volume is mounted read-only', () => expectStorageErrno('EROFS'));
+
+    it('keeps a permission refusal failing closed, and unknown errnos unnamed', () => {
+      expect(fileErrorForErrno('EACCES')).toBeUndefined();
+      expect(fileErrorForErrno('EPERM')).toBeUndefined();
+      expect(fileErrorForErrno(undefined)).toBeUndefined();
+      expect(fileErrorForErrno('ENOENT')).toBe('not_found');
+      expect(fileErrorForErrno('ELOOP')).toBeUndefined();
+    });
   });
 });
 

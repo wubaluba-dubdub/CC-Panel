@@ -114,6 +114,17 @@ const EXPECTED_ROUTE_TREE =
   '        ├── api/notifications/queue/:id (GET, HEAD)\n' +
   '        ├── api/projects (GET, HEAD, POST)\n' +
   '        │   └── /:uuid (GET, HEAD, PATCH, DELETE)\n' +
+  // ── The eight file routes (M2.3 P3) ────────────────────────────────────────
+  // `printRoutes({ commonPrefix: false })` collapses the shared segment `s` out of
+  // `files`, so the listing/upload routes render as a child of `/file` named `s`
+  // rather than as a path of their own. It is not a wildcard and not a shorthand:
+  // asking `/…/file` and `/…/files` separately gets two different answers, and the
+  // route-tree assertion in `files.test.ts` pins both halves of this shape.
+  '        │       ├── /file (GET, HEAD, PUT, DELETE)\n' +
+  '        │       │   └── s (GET, HEAD, PUT)\n' +
+  '        │       │       ├── /mkdir (POST)\n' +
+  '        │       │       └── /rename (POST)\n' +
+  '        │       └── /download (GET, HEAD)\n' +
   '        └── __throw (GET, HEAD)\n';
 
 /**
@@ -250,6 +261,10 @@ describe('M1.3 — sentinel leak sweep', () => {
         // A route with a path parameter, so the 404 body the uuid guard produces is swept
         // like every other: it is a body, and it must carry no sentinel either.
         `/${BASE}/api/projects/11111111-2222-3333-4444-555555555555`,
+        // The file routes answer 401 here, like `api/metrics` above, and their 401 is
+        // written by the same handler — but the route tree changed in M2.3 P3, so one
+        // of them joins the sweep rather than being counted as covered by its siblings.
+        `/${BASE}/api/projects/11111111-2222-3333-4444-555555555555/file`,
         `/${BASE}/does-not-exist`,
         '/',
         '/outside-the-base-path',

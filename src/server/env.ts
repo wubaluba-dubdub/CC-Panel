@@ -58,6 +58,9 @@ const envSchema = z.object({
   // which is not a hysteresis band but a machine that alternates on every sample.
   PANEL_WATCHDOG_MEMORY_PERCENT: z.string().optional(),
   PANEL_WATCHDOG_DISK_PERCENT: z.string().optional(),
+  // The upload cap (docs/FILES.md §5). Whole bytes, as a string because every
+  // environment variable is one; `parseByteSize` below turns it into a number.
+  PANEL_UPLOAD_MAX_BYTES: z.string().optional(),
   NODE_ENV: z.string().optional(),
 });
 
@@ -81,6 +84,18 @@ export interface Env {
   /** Whole percentage, clamped to 10–99 by `clampPercent`. */
   PANEL_WATCHDOG_MEMORY_PERCENT: number;
   PANEL_WATCHDOG_DISK_PERCENT: number;
+  /**
+   * The largest body `PUT /api/projects/:uuid/files` will accept, in bytes.
+   *
+   * Default 100 MiB, clamped to [1 MiB, 2 GiB]. The clamp is a range rather than
+   * a rejection because both ends of it are answers a reasonable operator could
+   * want — a smaller cap on a small volume, a larger one on a big one — while the
+   * values outside it are almost always a unit mistake (`4096` bytes for "4 KiB
+   * of slack" is a floor, not a limit) and the floor in particular must not be
+   * reachable: a 4-byte cap would make every upload fail with 413 and look like
+   * a broken client.
+   */
+  PANEL_UPLOAD_MAX_BYTES: number;
   NODE_ENV: string;
 }
 
@@ -98,6 +113,29 @@ function parsePercent(name: string, raw: string | undefined, fallback: number): 
     throw new Error(`${name} must be a whole percentage between 1 and 100 (got "${raw}")`);
   }
   return value;
+}
+
+/** The upload cap's ends: 1 MiB and 2 GiB, in bytes. */
+const UPLOAD_MIN_BYTES = 1024 * 1024;
+const UPLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+/** docs/FILES.md §5's default: 100 MiB. */
+const UPLOAD_DEFAULT_BYTES = 104857600;
+
+/**
+ * A whole byte count, clamped to [1 MiB, 2 GiB], or a boot failure naming the variable.
+ *
+ * Empty and whitespace-only mean "unset" — the same reading `parsePercent` gives them,
+ * and not `Number('')`, which is 0 and would silently turn "unset" into the 1 MiB floor.
+ * A non-integer is a failure rather than a truncation: `PANEL_UPLOAD_MAX_BYTES=1.5e7`
+ * is a scientific notation this variable has no business accepting silently.
+ */
+function parseByteSize(name: string, raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim().length === 0) return fallback;
+  const value = Number(raw.trim());
+  if (!Number.isInteger(value)) {
+    throw new Error(`${name} must be a whole number of bytes (got "${raw}")`);
+  }
+  return Math.min(Math.max(value, UPLOAD_MIN_BYTES), UPLOAD_MAX_BYTES);
 }
 
 /**
@@ -176,6 +214,11 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
       'PANEL_WATCHDOG_DISK_PERCENT',
       raw.PANEL_WATCHDOG_DISK_PERCENT,
       80,
+    ),
+    PANEL_UPLOAD_MAX_BYTES: parseByteSize(
+      'PANEL_UPLOAD_MAX_BYTES',
+      raw.PANEL_UPLOAD_MAX_BYTES,
+      UPLOAD_DEFAULT_BYTES,
     ),
     NODE_ENV: raw.NODE_ENV ?? 'development',
   };

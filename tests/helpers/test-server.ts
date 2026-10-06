@@ -109,6 +109,7 @@ export function makeTestEnv(overrides: EnvOverrides = {}): Env {
     PANEL_WATCHDOG_ENABLED: true,
     PANEL_WATCHDOG_MEMORY_PERCENT: 85,
     PANEL_WATCHDOG_DISK_PERCENT: 80,
+    PANEL_UPLOAD_MAX_BYTES: 104857600,
     NODE_ENV: 'test',
   };
 

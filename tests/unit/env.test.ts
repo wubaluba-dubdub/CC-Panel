@@ -84,4 +84,54 @@ describe('loadEnv', () => {
       process.env = original;
     }
   });
+
+  /**
+   * `PANEL_UPLOAD_MAX_BYTES` (docs/FILES.md §5).
+   *
+   * Run through `loadEnv` rather than a parser of its own, because the properties worth
+   * pinning are the ones an operator sees: an unset variable still yields a number, an
+   * empty one yields the default rather than `Number('') === 0`, a typo fails boot naming
+   * the variable, and both ends of the range clamp instead of rejecting.
+   */
+  describe('PANEL_UPLOAD_MAX_BYTES', () => {
+    /** `loadEnv` with this one variable set (or, with `value`, cleared) to `value`. */
+    function uploadBytes(value: string | undefined): number {
+      const original = { ...process.env };
+      Object.assign(process.env, validEnv);
+      if (value === undefined) delete process.env.PANEL_UPLOAD_MAX_BYTES;
+      else process.env.PANEL_UPLOAD_MAX_BYTES = value;
+      try {
+        return loadEnv().PANEL_UPLOAD_MAX_BYTES;
+      } finally {
+        process.env = original;
+      }
+    }
+
+    it('defaults to 100 MiB when unset', () => {
+      expect(uploadBytes(undefined)).toBe(104857600);
+    });
+
+    it('treats empty and whitespace as unset, not as zero', () => {
+      expect(uploadBytes('')).toBe(104857600);
+      expect(uploadBytes('   ')).toBe(104857600);
+    });
+
+    it('accepts a whole byte count', () => {
+      expect(uploadBytes('67108864')).toBe(67108864);
+      expect(uploadBytes(' 4194304 ')).toBe(4194304);
+    });
+
+    it('clamps to the 1 MiB floor and the 2 GiB ceiling', () => {
+      expect(uploadBytes('4096')).toBe(1048576);
+      expect(uploadBytes('1')).toBe(1048576);
+      expect(uploadBytes('2147483648')).toBe(2147483648);
+      expect(uploadBytes('4294967296')).toBe(2147483648);
+    });
+
+    it('fails boot on a non-integer, naming the variable', () => {
+      expect(() => uploadBytes('1.5')).toThrow(/PANEL_UPLOAD_MAX_BYTES/);
+      expect(() => uploadBytes('abc')).toThrow(/PANEL_UPLOAD_MAX_BYTES/);
+      expect(() => uploadBytes('100mb')).toThrow(/whole number of bytes/);
+    });
+  });
 });

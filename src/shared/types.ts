@@ -523,6 +523,44 @@ export type ErrorCode =
   /** The disk guard refused a create. Always 507, and never says how much room is left. */
   | 'insufficient_storage'
   | 'too_large'
+  /*
+   * ── The file routes (docs/FILES.md §2, §3, §5) ─────────────────────────────
+   *
+   * Fourteen codes, all of them reachable from `src/server/routes/files.ts`, and all of
+   * them obeying the rule above in the way the file routes can: each says only what the
+   * status already says. The pair worth spelling out is `binary`/`too_large_for_editor`,
+   * both 406 — "this file cannot be edited here" has two causes a client needs to
+   * distinguish (show it as text anyway vs. refuse to open it) and neither is a fact
+   * about the filesystem the caller did not put there by asking for the file.
+   */
+  /** The path was refused by the syntactic rules, or named the root for a write. 400. */
+  | 'invalid_path'
+  /** The editor body was not valid UTF-8. 400 — a body the server refused to decode. */
+  | 'invalid_text'
+  /** A symlink sits anywhere in the path, however it points. 403. */
+  | 'symlink_refused'
+  /** The path left the workspace after containment resolved it. 403. */
+  | 'path_refused'
+  /** The operation needs a file and the target is not one. 409. */
+  | 'not_a_file'
+  /** The operation needs a directory and the target is not one. 409. */
+  | 'not_a_directory'
+  /** The target already exists and the caller did not ask to replace it. 409. */
+  | 'exists'
+  /** The directory still has entries in it. 409, and never names any of them. */
+  | 'not_empty'
+  /** A device, socket or other non-regular entry where a file was expected. 409. */
+  | 'unsupported_kind'
+  /** The file contains bytes that are not text, so the editor will not open it. 406. */
+  | 'binary'
+  /** The file is over the editor's byte budget. 406, never with the size in the body. */
+  | 'too_large_for_editor'
+  /** `If-Match` was required and absent. 428, and says nothing about the current value. */
+  | 'precondition_required'
+  /** The `If-Match` given does not match. 412, and never with either side's bytes. */
+  | 'stale_version'
+  /** The volume is full, over quota, read-only or failing. 507, never with a path. */
+  | 'io_failed'
   | 'server_error';
 
 /**
@@ -552,6 +590,20 @@ export const ERROR_CODES = [
   'conflict',
   'insufficient_storage',
   'too_large',
+  'invalid_path',
+  'invalid_text',
+  'symlink_refused',
+  'path_refused',
+  'not_a_file',
+  'not_a_directory',
+  'exists',
+  'not_empty',
+  'unsupported_kind',
+  'binary',
+  'too_large_for_editor',
+  'precondition_required',
+  'stale_version',
+  'io_failed',
   'server_error',
 ] as const satisfies readonly ErrorCode[];
 

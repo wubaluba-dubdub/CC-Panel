@@ -3,6 +3,7 @@ import { attachSession } from '../plugins/auth.js';
 import { requireCsrfToken } from '../plugins/csrf.js';
 import type { RateLimiter } from '../plugins/rate-limit.js';
 import type { AuthRuntime } from '../services/auth-runtime.js';
+import type { FilesService } from '../services/files.service.js';
 import type { NotifyService } from '../services/notify.service.js';
 import type { ProjectStoreService } from '../services/project-store.service.js';
 import type { ProjectsRepository } from '../services/projects.service.js';
@@ -10,6 +11,7 @@ import type { ResourceSampler } from '../services/resources.service.js';
 import type { Watchdog } from '../services/watchdog.service.js';
 import auditRoutes from './audit.js';
 import authRoutes from './auth.js';
+import fileRoutes from './files.js';
 import metricsRoutes from './metrics.js';
 import notificationRoutes from './notifications.js';
 import projectRoutes from './projects.js';
@@ -35,6 +37,9 @@ export default async function apiRoutes(
     watchdog: Watchdog;
     projectStore: ProjectStoreService;
     projects: ProjectsRepository;
+    files: FilesService;
+    /** `env.PANEL_UPLOAD_MAX_BYTES`: the one number both the route and the service cap at. */
+    uploadMaxBytes: number;
   },
 ): Promise<void> {
   const { runtime, limiter } = opts;
@@ -86,5 +91,12 @@ export default async function apiRoutes(
     runtime,
     projects: opts.projects,
     projectStore: opts.projectStore,
+  });
+  // Last, and a separate encapsulated plugin: the two content-type parsers it adds
+  // belong to its own routes only (see the comment there), and registration order is
+  // what keeps `text/plain` meaning one thing inside it and another outside.
+  await app.register(fileRoutes, {
+    files: opts.files,
+    uploadMaxBytes: opts.uploadMaxBytes,
   });
 }

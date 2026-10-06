@@ -178,6 +178,46 @@ describe('the code set is closed', () => {
     expect(new Set(ERROR_CODES).size).toBe(ERROR_CODES.length);
   });
 
+  it('is exactly this list, in this order — a second enum has nowhere to hide', () => {
+    // Exact equality rather than a subset, and the order as well as the members. A subset
+    // assertion passes when a code is *removed*, which is the drift that matters: a client
+    // holding the old list would never reach the branch that names it, and the code would
+    // silently become a status code with a reason phrase attached.
+    //
+    // Twenty-eight: the fourteen of M1, and the fourteen of the file routes (M2.3 P3),
+    // all of them reachable from `src/server/routes/files.ts`.
+    expect(ERROR_CODES).toEqual([
+      'unauthenticated',
+      'bad_credentials',
+      'step_up_required',
+      'csrf_invalid',
+      'forbidden',
+      'rate_limited',
+      'auth_in_progress',
+      'weak_password',
+      'bad_request',
+      'not_found',
+      'conflict',
+      'insufficient_storage',
+      'too_large',
+      'invalid_path',
+      'invalid_text',
+      'symlink_refused',
+      'path_refused',
+      'not_a_file',
+      'not_a_directory',
+      'exists',
+      'not_empty',
+      'unsupported_kind',
+      'binary',
+      'too_large_for_editor',
+      'precondition_required',
+      'stale_version',
+      'io_failed',
+      'server_error',
+    ]);
+  });
+
   it('is spelled in exactly one place, so the client cannot drift from it', () => {
     // A code literal outside the shared contract and the throw sites is a second enum. The scan
     // is over `src/server`, and the owners are the file that declares the set, the handler that
@@ -210,6 +250,15 @@ describe('the code set is closed', () => {
       // the union is the declaration, every other literal in that file is a key of a
       // `Record<FileErrorCode, …>` the compiler forces to be exhaustive, or a throw site.
       'services/files.service.ts',
+      // M2.3 P3. The one error table: every literal in it is a key of a
+      // `Record<FileErrorCode, …>` or a `Record<PathEscapeCode, …>` the compiler makes
+      // exhaustive, or the code of the `HttpError` that carries it — a mapping, not a
+      // declaration. It is the only place a service failure learns its status.
+      'routes/files.ts',
+      // `contain-path.ts` throws `PathEscape('invalid_path')` for a path that never left
+      // the workstation — its own vocabulary, which P3 deliberately maps onto a code of
+      // that name rather than inventing a second one for the same refusal.
+      'utils/contain-path.ts',
     ]);
 
     const offenders: string[] = [];

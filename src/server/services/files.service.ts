@@ -23,7 +23,7 @@ import { ProjectStoreService } from './project-store.service.js';
 export type FileErrorCode =
   | 'project_not_found' | 'not_found' | 'not_a_file' | 'not_a_directory' | 'exists' | 'not_empty'
   | 'binary' | 'too_large_for_editor' | 'too_large' | 'precondition_required' | 'stale_version'
-  | 'unsupported_kind';
+  | 'unsupported_kind' | 'io_failed';
 /** Fixed text per code. Never the root, the path, the input, or errno's own words. */
 const MESSAGE: Readonly<Record<FileErrorCode, string>> = {
   project_not_found: 'project not found', not_found: 'not found', not_a_file: 'not a regular file',
@@ -31,6 +31,7 @@ const MESSAGE: Readonly<Record<FileErrorCode, string>> = {
   binary: 'binary file', too_large_for_editor: 'file too large for the editor',
   too_large: 'file too large', precondition_required: 'if-match required',
   stale_version: 'stale version', unsupported_kind: 'unsupported file kind',
+  io_failed: 'storage error',
 };
 /** The only error this module throws itself. `code` is what a caller branches on. */
 export class FileError extends Error {
@@ -76,11 +77,29 @@ export interface Download {
   /** The last path component. P3 builds `Content-Disposition` from it. */
   readonly filename: string;
 }
-/** The errno vocabulary this service can name. Anything else fails closed. */
+/**
+ * The errno vocabulary this service can name. Anything else fails closed.
+ *
+ * The last four are *storage* failures, not path rejections: a full, over-quota,
+ * unreadable or read-only volume is a fact about the disk the operator has to hear
+ * about (507 `io_failed` once P3 maps it), and `outside_root` — which exists to say
+ * "your path left the workspace" — would say the opposite of the truth. EACCES still
+ * fails closed: a permission refusal names the path's surroundings as much as it names
+ * the mode bits, and contain-path's `denied` step already refused that shape once.
+ */
 const ERRNO: Readonly<Record<string, FileErrorCode>> = {
   ENOENT: 'not_found', ENOTDIR: 'not_a_directory', EEXIST: 'exists',
   ENOTEMPTY: 'not_empty', EISDIR: 'not_a_file',
+  ENOSPC: 'io_failed', EDQUOT: 'io_failed', EIO: 'io_failed', EROFS: 'io_failed',
 };
+/**
+ * errno → {@link FileErrorCode}, exported so `tests/unit/files.service.test.ts` can
+ * give each of the four storage errnos a test of its own without having to make a real
+ * volume run out of space to produce one.
+ */
+export function fileErrorForErrno(errno: string | undefined): FileErrorCode | undefined {
+  return errno === undefined ? undefined : ERRNO[errno];
+}
 function errnoOf(err: unknown): string | undefined {
   if (typeof err !== 'object' || err === null || !('code' in err)) return undefined;
   const code: unknown = (err as { code: unknown }).code;
@@ -98,10 +117,10 @@ function asServiceError(err: unknown): Error {
   // O_NOFOLLOW answers ELOOP when the final component became a symlink after
   // containment checked it: the TOCTOU window, named as what it is.
   if (errno === 'ELOOP') return new PathEscape('symlink');
-  const code = errno === undefined ? undefined : ERRNO[errno];
+  const code = fileErrorForErrno(errno);
   if (code !== undefined) return new FileError(code);
-  // EACCES, ENOSPC, EIO — an errno this vocabulary does not carry — fails closed with
-  // fixed text, exactly as contain-path's `denied` step does.
+  // EACCES — an errno this vocabulary does not name — fails closed with fixed text,
+  // exactly as contain-path's `denied` step does.
   return new PathEscape('outside_root');
 }
 /** One catch for a whole method body; see {@link asServiceError}. */

@@ -44,6 +44,7 @@ import { ResourceSampler, type StartTimer } from './services/resources.service.j
 import { RUN_DIR, Watchdog } from './services/watchdog.service.js';
 import { ProjectStoreService } from './services/project-store.service.js';
 import { ProjectsRepository } from './services/projects.service.js';
+import { FilesService } from './services/files.service.js';
 import { readTelegramCredentials } from './services/telegram-config.js';
 import { TelegramTransport, type NotificationTransport } from './services/telegram.transport.js';
 import { seedAdminUser } from './services/user.service.js';
@@ -604,6 +605,16 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
   app.decorate('projectStore', projectStore);
   app.decorate('projects', projects);
 
+  // The file service, one instance for the eight routes registered below. Built here
+  // for the reason `projectStore` is: the routes are declared during boot, and a
+  // service that did not exist yet could not be handed to them.
+  const files = new FilesService({
+    projects,
+    store: projectStore,
+    audit: runtime.audit,
+    clock: runtime.clock,
+  });
+
   // Chain any audit row written before migration 008 existed, so `verify()` fails
   // only for tampering and not for history. No-op on every boot after the first.
   runtime.audit.initChain();
@@ -819,6 +830,8 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
     watchdog,
     projectStore,
     projects,
+    files,
+    uploadMaxBytes: env.PANEL_UPLOAD_MAX_BYTES,
     prefix: `/${basePath}`,
   });
 

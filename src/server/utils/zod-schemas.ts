@@ -126,6 +126,34 @@ export const projectPatchBody = z
   });
 
 /**
+ * The `POST /api/projects/:uuid/files/mkdir` body, and `POST …/files/rename`'s.
+ *
+ * ── Strings only, no extra keys, and no length limit of their own ────────────
+ *
+ * `.strict()` because both are *shape* declarations: an unrecognised key is a client
+ * bug, and a client bug that arrives as a `201 Created` with half a body applied is one
+ * somebody spends an afternoon chasing.
+ *
+ * No `.max()` on the strings. Two things already bound them — the global 64 KiB
+ * `bodyLimit` above the parser, and `contain-path`'s own grammar, which is the one place
+ * "how long may a path be" is decided — and a third limit here would be a second answer:
+ * an over-long path is an *invalid path* and not a malformed body, and capping characters
+ * here would make which of the two it is depend on how the bytes were spelled.
+ */
+export const fileMkdirBody = z
+  .object({
+    path: z.string(),
+  })
+  .strict();
+
+export const fileRenameBody = z
+  .object({
+    from: z.string(),
+    to: z.string(),
+  })
+  .strict();
+
+/**
  * Parses a request body, turning a schema failure into a 400 with the standard
  * reason phrase and nothing else.
  *

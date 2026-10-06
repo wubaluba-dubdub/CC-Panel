@@ -48,6 +48,22 @@ export const ROUTE_TO_AUDIT_EVENT: Readonly<Record<string, string>> = {
   'POST /api/projects': AuditEvent.ProjectCreated,
   'PATCH /api/projects/:uuid': AuditEvent.ProjectUpdated,
   'DELETE /api/projects/:uuid': AuditEvent.ProjectDeleted,
+  // ── The file routes (M2.3 P3) ────────────────────────────────────────────────
+  // Five mutating routes, and one read that is a write of a different kind: a download
+  // reads a project's bytes off the disk and out of the panel's trust boundary, which
+  // is precisely what §7 of docs/FILES.md wants a row for. It is here as a *primary*
+  // mapping for that reason, not because it mutates anything.
+  //
+  // `mkdir` maps to `FileWritten` rather than an event of its own, because that is what
+  // the service writes (a directory is recorded as `file.written` with `kind: 'dir'`) —
+  // this table maps a route onto the row it produces, and inventing an event here would
+  // make the two disagree.
+  'PUT /api/projects/:uuid/file': AuditEvent.FileWritten,
+  'PUT /api/projects/:uuid/files': AuditEvent.FileUploaded,
+  'POST /api/projects/:uuid/files/mkdir': AuditEvent.FileWritten,
+  'POST /api/projects/:uuid/files/rename': AuditEvent.FileRenamed,
+  'DELETE /api/projects/:uuid/file': AuditEvent.FileDeleted,
+  'GET /api/projects/:uuid/download': AuditEvent.FileDownloaded,
 };
 
 /**
@@ -82,6 +98,17 @@ const ALL_MUTATING_ROUTES: readonly { method: string; path: string }[] = [
   { method: 'POST', path: '/api/projects' },
   { method: 'PATCH', path: '/api/projects/:uuid' },
   { method: 'DELETE', path: '/api/projects/:uuid' },
+  // ── The file routes (M2.3 P3) ────────────────────────────────────────────────
+  // Five of the eight. The three reads are absent for the same reason every other GET
+  // is: a list, an editor read and a download change nothing on disk. `GET …/download`
+  // is the one GET that writes a row anyway, and it is mapped in ROUTE_TO_AUDIT_EVENT
+  // rather than listed here, because this list exists to answer "what may this route
+  // *change*", and a download answers that with: a row that says it happened.
+  { method: 'PUT', path: '/api/projects/:uuid/file' },
+  { method: 'PUT', path: '/api/projects/:uuid/files' },
+  { method: 'POST', path: '/api/projects/:uuid/files/mkdir' },
+  { method: 'POST', path: '/api/projects/:uuid/files/rename' },
+  { method: 'DELETE', path: '/api/projects/:uuid/file' },
 ];
 
 describe('audit coverage — every mutating route is audited or pinned', () => {
