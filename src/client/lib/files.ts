@@ -1,4 +1,4 @@
-import { ApiError, NetworkError } from './api.js';
+import { ApiError, NetworkError, readFile } from './api.js';
 import { en, type TranslationKey } from '../i18n/en.js';
 import type { FileEntry } from '../../shared/types.js';
 
@@ -72,6 +72,42 @@ export function errorKeyOf(err: unknown): TranslationKey {
   if (err.code === 'server_error') return 'error.server';
   const key = `error.${err.code.replace(/_(\w)/g, (_, letter: string) => letter.toUpperCase())}`;
   return key in en ? (key as TranslationKey) : 'error.unknown';
+}
+
+/**
+ * What the conflict comparison is able to show: the version now on disk, its absence, or a
+ * refusal to show it at all. Three answers, because there are exactly three situations a
+ * second `GET /file` can land in once a save has been refused with `412`.
+ */
+export type ConflictLoad =
+  | { kind: 'changed'; text: string; etag: string; bytes: number }
+  | { kind: 'gone' }
+  | { kind: 'unreadable'; code: string };
+
+/**
+ * The one read the conflict screen makes: `GET /file`, once, and never a write.
+ *
+ * It exists so an operator who is about to overwrite an agent's edit can *see* that edit
+ * first (`docs/FILES.md` §4). A `404 not_found` is `'gone'` — the file was deleted while it
+ * was being edited — and a `406` (binary, over the editor cap) or any other `ApiError` is
+ * `'unreadable'`: there is no text to compare against, so no overwrite is offered either.
+ *
+ * A `401` and a `NetworkError` are *not* conflict states: they propagate, the drop-to-login
+ * on `401` still fires inside the API layer, and the editor reports them like any other
+ * failed request.
+ */
+export async function loadConflict(uuid: string, path: string): Promise<ConflictLoad> {
+  try {
+    const file = await readFile(uuid, path);
+    return { kind: 'changed', text: file.text, etag: file.etag, bytes: file.bytes };
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) throw err;
+    if (err instanceof ApiError && err.status === 404 && err.code === 'not_found') {
+      return { kind: 'gone' };
+    }
+    if (err instanceof ApiError) return { kind: 'unreadable', code: err.code };
+    throw err;
+  }
 }
 
 /** A workspace-relative path from its parts. The listing's only path builder. */

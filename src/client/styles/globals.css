@@ -745,6 +745,34 @@ bdi {
   tab-size: 2;
 }
 
+/* The comparison: two read-only panes, side by side when there is room for both and stacked
+ * when there is not — one column below the same breakpoint the shell collapses at, so a narrow
+ * screen reads the two versions one after the other rather than at half a line each. The panes
+ * inherit every editor textarea rule from `.files-editor textarea`; what lives here is only the
+ * layout, in logical properties, so the pair mirrors for Persian by the same rules as the rest.
+ */
+.files-conflict {
+  display: grid;
+  gap: var(--s2);
+}
+
+.files-conflict-panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--s3);
+}
+
+.files-conflict-pane {
+  display: grid;
+  gap: var(--s1);
+}
+
+@media (max-width: 720px) {
+  .files-conflict-panes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ── Notices ──────────────────────────────────────────────────────────────
  * Colour is never the only signal: each carries its own word, because a red border alone is
  * invisible to a colour-blind operator and to a screen reader.

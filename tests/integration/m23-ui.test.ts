@@ -40,6 +40,11 @@ function client(relative: string): string {
   return code(clientFiles(new RegExp(`^${name.replace('.', '\\.')}$`))[0]!);
 }
 
+/** The editor's conflict branch, as source: everything a `412` puts on screen, and nothing else. */
+function conflictBlock(source: string): string {
+  return /if \(phase === 'conflict' && conflict !== null\)[\s\S]*?\n  }/.exec(source)?.[0] ?? '';
+}
+
 interface Scanned {
   rel: string;
   body: string;
@@ -152,6 +157,105 @@ describe('M2.3 — the file browser keeps to its own side of the wire', () => {
     expect(listing).toContain('confirmLeave');
     // Delete is a question with both versions named, never a browser confirm().
     expect(listing).toContain('deleteTitle');
+  });
+});
+
+describe('M2.3 — a refused save shows both versions before anything is written', () => {
+  it('renders the comparison as two read-only textareas, each behind its own label', () => {
+    const editor = client('pages/files/FileEditor.tsx');
+    const panes = editor.match(/<textarea\s+id="files-conflict-[\s\S]*?\/>/g) ?? [];
+    expect(panes).toHaveLength(2);
+    for (const pane of panes) {
+      // `readOnly`, never `disabled`: a disabled textarea loses its text to selection, to a
+      // screen reader and to copying — and it is the comparison an operator reads, not an edit.
+      expect(pane).toContain('readOnly');
+      expect(pane).toContain('spellCheck={false}');
+      expect(pane).toContain('dir="auto"');
+      expect(pane).not.toContain('disabled');
+    }
+    expect(editor).toContain('<label htmlFor="files-conflict-mine">');
+    expect(editor).toContain('<label htmlFor="files-conflict-disk">');
+    // The conflict phase owns the screen: the panes and the decisions live inside it, and the
+    // editor's own textarea and Save button do not.
+    const view = conflictBlock(editor);
+    expect(view).toContain('id="files-conflict-mine"');
+    expect(view).toContain('id="files-conflict-disk"');
+    expect(view).not.toContain('files-editor-text');
+    expect(view).not.toContain("t('files.save')");
+  });
+
+  it('writes only against a validator that was on screen, and the old re-read is gone by name', () => {
+    const editor = client('pages/files/FileEditor.tsx');
+    // The removed behaviour, by both names it had: the button and the fresh-ETag re-read.
+    expect(editor).not.toContain('saveAnyway');
+    expect(editor).not.toContain('files.saveAnyway');
+    expect(editor).not.toMatch(/\bfresh\b/);
+    // Both write sites name their validator: the one loaded into the editor, or the one the
+    // comparison is showing. Neither takes an ETag out of a read made at write time.
+    const writes = [...editor.matchAll(/writeFile\(([^)]*)\)/g)].map((match) => match[1]!);
+    expect(writes).toHaveLength(2);
+    for (const args of writes) {
+      expect(args.split(',').map((part) => part.trim())[3]).toMatch(/^(etag|diskEtag)$/);
+    }
+    // The editor reads a file exactly once — the load. Everything the conflict phase knows
+    // about the disk arrives through that loader and is rendered before any write.
+    expect(editor.match(/readFile\(/g)).toHaveLength(1);
+    expect(editor.match(/loadConflict\(/g)).toHaveLength(1);
+    const files = client('lib/files.ts');
+    const loader = files.split('export async function loadConflict')[1]?.split('\n}')[0] ?? '';
+    expect(loader).toContain('readFile(uuid, path)');
+    expect(loader).not.toContain('writeFile');
+  });
+
+  it('sends the overwrite with the ETag the comparison showed, and re-enters rather than loops', () => {
+    const editor = client('pages/files/FileEditor.tsx');
+    const overwrite = /const overwriteDisk[\s\S]*?\n  };/.exec(editor)?.[0] ?? '';
+    expect(overwrite).toContain('view.disk.etag');
+    expect(overwrite).not.toContain('readFile');
+    // A second refusal opens a fresh comparison; it never escalates to an unconditional write.
+    expect(overwrite).toContain('void enterConflict(mine)');
+    expect(editor).not.toContain('overwrite=1');
+    // Taking the disk version makes it the text, the baseline and the validator: clean.
+    const useDisk = /const useDiskVersion[\s\S]*?\n  };/.exec(editor)?.[0] ?? '';
+    expect(useDisk).toContain('setBaseline(view.disk.text)');
+    expect(useDisk).toContain('setEtag(view.disk.etag)');
+    // Going back moves neither the text nor the old ETag, so the next save conflicts again.
+    const back = /const backToEditing[\s\S]*?\n  };/.exec(editor)?.[0] ?? '';
+    expect(back).not.toContain('setEtag');
+    expect(back).not.toContain('setText');
+  });
+
+  it('withholds the overwrite in both states where there is nothing to compare', () => {
+    const editor = client('pages/files/FileEditor.tsx');
+    const view = conflictBlock(editor);
+    expect(view).toContain("t('files.conflictGone')");
+    expect(view).toContain("t('files.conflictUnreadable')");
+    expect(view).toContain('fileDownloadUrl(uuid, open)');
+    expect(view).toContain("t('common.close')");
+    // Both decisions that write sit behind the one state that has something to compare; the
+    // `gone` and `unreadable` states reach neither of them.
+    const changed = view.indexOf("view.status === 'changed'");
+    expect(changed).toBeGreaterThan(0);
+    expect(view.indexOf('onClick={useDiskVersion}')).toBeGreaterThan(changed);
+    expect(view.indexOf('onClick={() => void overwriteDisk()}')).toBeGreaterThan(changed);
+    // The three decisions, and only the three, in that state.
+    expect(view).toContain("t('files.conflictUseDisk')");
+    expect(view).toContain("t('files.conflictOverwrite')");
+    expect(view).toContain("t('files.conflictBack')");
+  });
+
+  it('guards Ctrl/Cmd+S during the conflict phase, and hands the guard to both panes', () => {
+    const editor = client('pages/files/FileEditor.tsx');
+    const handler = /const onKeyDown[\s\S]*?\n  };/.exec(editor)?.[0] ?? '';
+    expect(handler).toContain('event.preventDefault()');
+    expect(handler).toContain("if (phase === 'conflict') return;");
+    expect(handler).toContain('void save()');
+    // The guard precedes the save, so the branch cannot fall through to it.
+    expect(handler.indexOf("if (phase === 'conflict') return;")).toBeLessThan(
+      handler.indexOf('void save()'),
+    );
+    // The same handler, not none, on the editor's textarea and on both comparison panes.
+    expect(editor.match(/onKeyDown=\{onKeyDown\}/g)).toHaveLength(3);
   });
 });
 

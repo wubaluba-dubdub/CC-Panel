@@ -283,9 +283,17 @@ export const en = {
   'files.saved': 'Saved {name}.',
   'files.unsaved': 'Unsaved changes',
   'files.reload': 'Reload from disk',
-  'files.saveAnyway': 'Save anyway',
   'files.conflict':
-    'This file changed on disk after it was opened, so nothing was written. Reload to see the other version, or save anyway to replace it with what is in the editor.',
+    'This file changed on disk after it was opened, so nothing was written. Both versions are below, side by side: read them, then choose which one the file should keep.',
+  'files.conflictMine': 'Your version (not saved)',
+  'files.conflictDisk': 'Version on disk now',
+  'files.conflictUseDisk': 'Use the disk version',
+  'files.conflictOverwrite': 'Save mine over the disk version',
+  'files.conflictBack': 'Back to editing',
+  'files.conflictGone':
+    'This file was deleted on disk while you were editing; your text is still in the editor.',
+  'files.conflictUnreadable':
+    'The version on disk can no longer be shown in the editor, so there is nothing to compare against — it is binary, too large, or it could not be read. Download it to see what you would be overwriting.',
   'files.leaveTitle': 'Leave without saving?',
   'files.leaveWarn': 'The editor has changes that were not saved. Leaving discards them.',
   'files.leaveConfirm': 'Discard and continue',

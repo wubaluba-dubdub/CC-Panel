@@ -22,6 +22,7 @@ import {
   compareEntries,
   errorKeyOf,
   joinPath,
+  loadConflict,
   mergeEntries,
   parentPath,
 } from '../../src/client/lib/files.js';
@@ -39,7 +40,7 @@ import type { FileEntry } from '../../src/shared/types.js';
  * `204`) are read as success rather than as a JSON parse failure; and that a `409`, a `406`
  * and a `412` arrive as the closed-set codes the dictionary maps in both languages.
  *
- * What it does not see: React. That `FileEditor` renders the 412 as a "save anyway" question
+ * What it does not see: React. That `FileEditor` renders a `412` as a two-pane comparison
  * and that `FileBrowser` routes a dirty editor through one leave dialog are source assertions
  * in `tests/integration/m23-ui.test.ts`, because this suite has no DOM.
  */
@@ -314,6 +315,110 @@ describe('the file routes, on the wire', () => {
     // The literal `%` in the name arrived as `%25` — once, not as `%2525`.
     expect(url).toContain('%25');
     expect(url).not.toContain('%2525');
+  });
+});
+
+describe('loadConflict — the one read the comparison is allowed to make', () => {
+  it('answers a 200 with the disk text, its ETag and its bytes: one GET, zero writes', async () => {
+    replies = [json(200, { text: 'نسخهٔ دیسک', etag: '"sha256-e2"', bytes: 22 }, { etag: '"sha256-e2"' })];
+
+    const loaded = await loadConflict(UUID, 'docs/یادداشت.txt');
+
+    expect(loaded).toEqual({ kind: 'changed', text: 'نسخهٔ دیسک', etag: '"sha256-e2"', bytes: 22 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.init.method).toBe('GET');
+    expect(calls[0]!.url).toBe(
+      `${BASE}/api/projects/${UUID}/file?path=${encodeURIComponent('docs/یادداشت.txt')}`,
+    );
+  });
+
+  it('reads a 404 not_found as gone, which is the pane that is never drawn', async () => {
+    replies = [json(404, { error: 'Not Found', code: 'not_found' })];
+
+    await expect(loadConflict(UUID, 'a.txt')).resolves.toEqual({ kind: 'gone' });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.init.method).toBe('GET');
+  });
+
+  it('reads both 406 refusals as unreadable with the code that named them', async () => {
+    replies = [
+      json(406, { error: 'Not Acceptable', code: 'binary' }),
+      json(406, { error: 'Not Acceptable', code: 'too_large_for_editor' }),
+      empty(406),
+    ];
+
+    await expect(loadConflict(UUID, 'shot.png')).resolves.toEqual({
+      kind: 'unreadable',
+      code: 'binary',
+    });
+    await expect(loadConflict(UUID, 'big.log')).resolves.toEqual({
+      kind: 'unreadable',
+      code: 'too_large_for_editor',
+    });
+    // A proxy that ate the body still lands in the same state, under the status's own guess.
+    await expect(loadConflict(UUID, 'big.log')).resolves.toEqual({
+      kind: 'unreadable',
+      code: 'too_large_for_editor',
+    });
+    expect(calls.map((call) => call.init.method)).toEqual(['GET', 'GET', 'GET']);
+  });
+
+  it('drops to the login screen on a 401, and rejects rather than inventing a conflict', async () => {
+    let dropped = 0;
+    setApiHandlers({
+      onUnauthenticated: () => {
+        dropped += 1;
+      },
+    });
+    replies = [json(401, { error: 'Unauthorized', code: 'unauthenticated' })];
+
+    const err = await loadConflict(UUID, 'a.txt').catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(401);
+    expect(dropped).toBe(1);
+  });
+
+  it('lets a network failure propagate, as every other request does', async () => {
+    networkFails = true;
+
+    const err = await loadConflict(UUID, 'a.txt').catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('drives PUT 412 → GET → PUT, and the second PUT carries exactly the ETag the GET returned', async () => {
+    replies = [
+      json(412, { error: 'Precondition Failed', code: 'stale_version' }),
+      json(200, { text: 'نسخهٔ دیسک', etag: '"sha256-e2"', bytes: 16 }, { etag: '"sha256-e2"' }),
+      json(200, { etag: '"sha256-e3"', bytes: 12 }, { etag: '"sha256-e3"' }),
+    ];
+
+    const refused = await writeFile(UUID, 'a.txt', 'mine', '"sha256-e1"').catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(ApiError);
+    expect((refused as ApiError).status).toBe(412);
+    expect((refused as ApiError).code).toBe('stale_version');
+
+    const shown = await loadConflict(UUID, 'a.txt');
+    expect(shown).toEqual({
+      kind: 'changed',
+      text: 'نسخهٔ دیسک',
+      etag: '"sha256-e2"',
+      bytes: 16,
+    });
+    const shownEtag = shown.kind === 'changed' ? shown.etag : '';
+
+    const saved = await writeFile(UUID, 'a.txt', 'mine', shownEtag);
+
+    expect(calls.map((call) => call.init.method)).toEqual(['PUT', 'GET', 'PUT']);
+    expect(header(calls[2]!.init, 'If-Match')).toBe('"sha256-e2"');
+    expect(shownEtag).toBe('"sha256-e2"');
+    // Nothing re-read between the comparison and the write: the GET is the only read in the
+    // sequence, and its ETag is the one the second PUT sent.
+    expect(calls.filter((call) => call.init.method === 'GET')).toHaveLength(1);
+    expect(saved).toEqual({ etag: '"sha256-e3"', bytes: 12 });
   });
 });
 
