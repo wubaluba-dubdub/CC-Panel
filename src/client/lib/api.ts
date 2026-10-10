@@ -2,6 +2,9 @@ import type {
   CreateProjectRequest,
   ErrorCode,
   ErrorResponse,
+  FileListResponse,
+  FileSaveResponse,
+  FileTextResponse,
   ProjectDto,
   ProjectListResponse,
   StepUpResponse,
@@ -92,12 +95,12 @@ function basePath(): string {
   if (typeof base !== 'string' || base === '') {
     // This is the failure that presents as a blank page: `bootstrap.js` did not run, or ran and
     // was blocked by the CSP. Saying so is worth more than a stack of 404s — **but only to
-    // whoever reads a stack trace.** The one call site sits inside `send`'s `try`, and its
-    // `catch` converts whatever is thrown here into the same generic `NetworkError` a dead
-    // server produces, so this message never reaches the screen and never reaches `onError`.
-    // That is deliberate and unchanged: a missing `window.__BASE__` means the bundle is
-    // unserviceable, and a client that cannot build a URL has nothing useful to say about
-    // *why*. Keep the message; do not expect it to surface.
+    // whoever reads a stack trace.** The request-path call sites sit inside `perform`'s `try`,
+    // and its `catch` converts whatever is thrown here into the same generic `NetworkError` a
+    // dead server produces, so this message never reaches the screen and never reaches
+    // `onError`. The one call outside that path is `fileDownloadUrl`, whose URL a screen reads
+    // at render time on a bundle that is equally unserviceable. Keep the message; do not expect
+    // it to surface.
     throw new Error('panel: window.__BASE__ is missing — bootstrap.js did not run');
   }
   return base;
@@ -139,33 +142,58 @@ interface RequestOptions {
   signal?: AbortSignal;
 }
 
-async function send<T>(
-  method: Method,
-  path: string,
-  body?: unknown,
-  options: RequestOptions = {},
-): Promise<T> {
+/** One request on the wire, shared by {@link send} and {@link sendRaw}. */
+interface Wire {
+  method: Method;
+  /** Panel-relative, without the base path. */
+  path: string;
+  /** A JSON body. Excluded when `raw` is present. */
+  body?: unknown;
+  /** A raw body and its content type: `text/plain` for the editor, octet-stream for uploads. */
+  raw?: { data: BodyInit; contentType: string };
+  /** Extra request headers, merged over the defaults. */
+  headers?: Record<string, string>;
+  options?: RequestOptions;
+}
+
+/**
+ * The single fetch; returns the parsed value **and** the `ETag` header, because the file
+ * routes put the optimistic-concurrency validator there rather than in the body.
+ */
+async function perform<T>(wire: Wire): Promise<{ value: T; etag: string | null }> {
+  const options = wire.options ?? {};
   const headers: Record<string, string> = { Accept: 'application/json' };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (wire.raw !== undefined) {
+    headers['Content-Type'] = wire.raw.contentType;
+  } else if (wire.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  for (const [name, value] of Object.entries(wire.headers ?? {})) headers[name] = value;
 
   // Safe methods are exempt server-side, so the header is sent only where it is checked.
-  if (method !== 'GET') {
+  if (wire.method !== 'GET') {
     const token = readCsrfToken();
     if (token !== null) headers['X-CSRF-Token'] = token;
   }
 
+  const body =
+    wire.raw !== undefined
+      ? wire.raw.data
+      : wire.body === undefined
+        ? undefined
+        : JSON.stringify(wire.body);
+
   let response: Response;
   try {
-    response = await fetch(`${basePath()}${path}`, {
-      method,
+    response = await fetch(`${basePath()}${wire.path}`, {
+      method: wire.method,
       headers,
       credentials: 'same-origin',
-      // Never follow a redirect: every route here answers with JSON, and a redirect would mean
-      // something has been put in front of the panel that the CSP and the origin check have
-      // not been told about.
+      // Never follow a redirect: every route answers JSON, and a redirect would mean
+      // something sits in front of the panel that the CSP and origin check were not told about.
       redirect: 'error',
       cache: 'no-store',
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(body === undefined ? {} : { body }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
   } catch (err) {
@@ -175,8 +203,11 @@ async function send<T>(
   }
 
   if (response.ok) {
-    if (response.status === 204) return undefined as T;
-    return (await response.json()) as T;
+    // **Empty bodies are success, not parse failures.** mkdir `201`, rename `200` and
+    // delete `204` answer with nothing, so the text is parsed only when there is text.
+    const text = await response.text();
+    const value = (text === '' ? undefined : (JSON.parse(text) as T)) as T;
+    return { value, etag: response.headers.get('etag') };
   }
 
   const code = await codeOf(response);
@@ -193,7 +224,7 @@ async function send<T>(
     handlers.onStepUpRequired !== undefined
   ) {
     const granted = await handlers.onStepUpRequired();
-    if (granted) return send<T>(method, path, body, { ...options, noStepUp: true });
+    if (granted) return perform<T>({ ...wire, options: { ...options, noStepUp: true } });
   }
 
   if (response.status === 401 && options.noRedirect !== true) {
@@ -210,6 +241,37 @@ async function send<T>(
     code,
     seconds !== null && Number.isFinite(seconds) ? seconds : null,
   );
+}
+
+async function send<T>(
+  method: Method,
+  path: string,
+  body?: unknown,
+  options: RequestOptions = {},
+): Promise<T> {
+  const { value } = await perform<T>(
+    body === undefined ? { method, path, options } : { method, path, body, options },
+  );
+  return value;
+}
+
+/**
+ * A request with a raw body and caller-chosen headers, returning the response's `ETag`.
+ * The editor `PUT` sends `text/plain;charset=utf-8` with `If-Match` and never
+ * `?overwrite=1`; the upload `PUT` sends `application/octet-stream` with no overwrite
+ * parameter either. The `ETag` comes back because that is where the validator of the
+ * version just written lives.
+ */
+async function sendRaw<T>(
+  method: Method,
+  path: string,
+  data: BodyInit,
+  contentType: string,
+  headers: Record<string, string> = {},
+  options: RequestOptions = {},
+): Promise<{ data: T; etag: string | null }> {
+  const done = await perform<T>({ method, path, raw: { data, contentType }, headers, options });
+  return { data: done.value, etag: done.etag };
 }
 
 /**
@@ -236,12 +298,25 @@ async function codeOf(response: Response): Promise<ErrorCode> {
       return 'forbidden';
     case 404:
       return 'not_found';
+    case 406:
+      // Both 406s — binary and over the editor cap — mean download-only, never a text edit;
+      // the body's own code is read first, and this is the fallback when a proxy ate it.
+      return 'too_large_for_editor';
     case 409:
       return 'conflict';
+    case 412:
+      // `If-Match` did not match: the file changed under the editor (§4).
+      return 'stale_version';
     case 413:
       return 'too_large';
+    case 428:
+      // A write with no `If-Match`: a bug, not a state, and never an unconditional overwrite.
+      return 'precondition_required';
     case 429:
       return 'rate_limited';
+    case 507:
+      // The volume is full, over quota, read-only or failing (§4 atomic saves).
+      return 'io_failed';
     default:
       return 'server_error';
   }
@@ -329,4 +404,87 @@ export function updateProject(
  */
 export function deleteProject(uuid: string, options?: RequestOptions): Promise<void> {
   return api.del<void>(`/api/projects/${encodeURIComponent(uuid)}`, options);
+}
+
+// ── The file routes (docs/FILES.md §8) ─────────────────────────────────────
+// Seven of the eight routes; the eighth is {@link fileDownloadUrl}, which returns a URL
+// for a browser navigation rather than a fetch, so a download never becomes a `Blob` here.
+// None of the eight is step-up gated, so no call takes `RequestOptions`. Every path
+// parameter goes through `encodeURIComponent` exactly once, which is what keeps a Persian
+// name, a `%`, a `+` and an `&` byte-identical end to end.
+
+/** `GET /files?path=&cursor=` — one page of a directory, cursor by name. */
+export function listFiles(uuid: string, dir: string, cursor?: string): Promise<FileListResponse> {
+  const query = `?path=${encodeURIComponent(dir)}${
+    cursor === undefined ? '' : `&cursor=${encodeURIComponent(cursor)}`
+  }`;
+  return api.get<FileListResponse>(`/api/projects/${encodeURIComponent(uuid)}/files${query}`);
+}
+
+/** `GET /file?path=` — the text, its ETag and its byte count; `406` when binary or over the cap. */
+export function readFile(uuid: string, path: string): Promise<FileTextResponse> {
+  return api.get<FileTextResponse>(
+    `/api/projects/${encodeURIComponent(uuid)}/file?path=${encodeURIComponent(path)}`,
+  );
+}
+
+/**
+ * `PUT /file?path=` — the editor's save, as a raw `text/plain;charset=utf-8` body.
+ * `If-Match` carries the ETag of the version loaded; a mismatch is `412` and no write, so
+ * an agent's edit between load and save can never be overwritten. No code path in the
+ * client sends `overwrite=1`: a lost race is the operator's decision, made with both
+ * versions in front of them.
+ */
+export function writeFile(
+  uuid: string,
+  path: string,
+  text: string,
+  etag: string,
+): Promise<FileSaveResponse> {
+  return sendRaw<FileSaveResponse>(
+    'PUT',
+    `/api/projects/${encodeURIComponent(uuid)}/file?path=${encodeURIComponent(path)}`,
+    text,
+    'text/plain;charset=utf-8',
+    { 'If-Match': etag },
+  ).then((done) => done.data);
+}
+
+/** `PUT /files?path=` — one uploaded file as raw bytes. No `overwrite` parameter, ever. */
+export function uploadFile(uuid: string, path: string, blob: Blob): Promise<FileSaveResponse> {
+  return sendRaw<FileSaveResponse>(
+    'PUT',
+    `/api/projects/${encodeURIComponent(uuid)}/files?path=${encodeURIComponent(path)}`,
+    blob,
+    'application/octet-stream',
+  ).then((done) => done.data);
+}
+
+/** `POST /files/mkdir` — `201` with an empty body. */
+export function makeDir(uuid: string, path: string): Promise<void> {
+  return send<void>('POST', `/api/projects/${encodeURIComponent(uuid)}/files/mkdir`, { path });
+}
+
+/** `POST /files/rename` — `{ from, to }`, both through §2; `200` with an empty body. */
+export function renameFile(uuid: string, from: string, to: string): Promise<void> {
+  return send<void>('POST', `/api/projects/${encodeURIComponent(uuid)}/files/rename`, { from, to });
+}
+
+/** `DELETE /file?path=` — a file, or an **empty** directory; never a recursive one (§8). */
+export function deleteFile(uuid: string, path: string): Promise<void> {
+  return send<void>(
+    'DELETE',
+    `/api/projects/${encodeURIComponent(uuid)}/file?path=${encodeURIComponent(path)}`,
+  );
+}
+
+/**
+ * The download URL, for an `<a href>` — a browser navigation, not a fetch, built through
+ * `basePath()` like every other URL. The response is `Content-Disposition: attachment`
+ * with an RFC 5987 `filename*`, `application/octet-stream` regardless of the real type and
+ * `Cache-Control: no-store` — so navigating here cannot render a workspace `.html` on the
+ * panel's own origin, which would be stored XSS with the session in reach.
+ */
+export function fileDownloadUrl(uuid: string, path: string): string {
+  return `${basePath()}/api/projects/${encodeURIComponent(uuid)}/download?path=${encodeURIComponent(path)}`;
 }

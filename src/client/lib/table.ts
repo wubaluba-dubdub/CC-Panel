@@ -219,8 +219,37 @@ export const TELEGRAM_TABLE: KeyValueSpec = {
   ],
 };
 
+/**
+ * The project screen's Files tab: a directory of the workspace, one page at a time.
+ * Expandable because an entry's actions — download, rename, delete — are a form-shaped row
+ * of controls, the place the other tables put theirs. The name column is flex because a
+ * name is the one thing here the operator wrote; the kind column is `level`, wide enough
+ * for "Directory" in either language — the budget that caught "This device" wrapping.
+ */
+export const FILES_TABLE = {
+  name: 'files',
+  caption: 'files.caption',
+  expandable: true,
+  columns: [
+    { key: 'files.colName', size: 'flex' },
+    {
+      key: 'files.colKind',
+      size: 'level',
+      labels: ['files.kindDir', 'files.kindFile', 'files.kindLink', 'files.kindOther'],
+    },
+    { key: 'files.colSize', size: 'stamp' },
+    { key: 'files.colModified', size: 'stamp' },
+  ],
+} as const;
+
 /** Every table in the client, for the scans. A table that is not here is not asserted. */
-export const ALL_TABLES: readonly TableSpec[] = [SESSIONS_TABLE, AUDIT_TABLE, SECRETS_TABLE, PROJECTS_TABLE];
+export const ALL_TABLES: readonly TableSpec[] = [
+  SESSIONS_TABLE,
+  AUDIT_TABLE,
+  SECRETS_TABLE,
+  PROJECTS_TABLE,
+  FILES_TABLE,
+];
 
 export const ALL_KEY_VALUE_TABLES: readonly KeyValueSpec[] = [TELEGRAM_TABLE, PROJECT_SUMMARY_TABLE];
 
@@ -229,3 +258,4 @@ export type SessionColumnKey = (typeof SESSIONS_TABLE)['columns'][number]['key']
 export type AuditColumnKey = (typeof AUDIT_TABLE)['columns'][number]['key'];
 export type SecretColumnKey = (typeof SECRETS_TABLE)['columns'][number]['key'];
 export type ProjectColumnKey = (typeof PROJECTS_TABLE)['columns'][number]['key'];
+export type FileColumnKey = (typeof FILES_TABLE)['columns'][number]['key'];

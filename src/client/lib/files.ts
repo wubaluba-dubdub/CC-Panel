@@ -1,0 +1,118 @@
+import { ApiError, NetworkError } from './api.js';
+import { en, type TranslationKey } from '../i18n/en.js';
+import type { FileEntry } from '../../shared/types.js';
+
+/**
+ * The file browser's pure logic: name rules, path joining, the merge that keeps a paginated
+ * listing free of duplicates, and the code-to-dictionary mapping every failure goes through.
+ * The rules worth testing with no DOM live here, and `tests/unit/files-client.test.ts` drives
+ * every one of them — including the byte-exact case a rendered screen could only hit by
+ * accident (a 255-byte Persian name accepted, a 256-byte one refused). Every rule mirrors
+ * `src/server/services/files.service.ts`, applied *before* the request is sent; the server
+ * is still asked every time and a disagreement fails on its side, where it should fail.
+ */
+
+/** The editor's byte budget, mirroring `EDITOR_MAX_BYTES` in `services/files.service.ts`. */
+export const EDITOR_MAX_BYTES = 2 * 1024 * 1024;
+
+/** Per-component name cap, in UTF-8 bytes (`docs/FILES.md` §2). */
+export const NAME_MAX_BYTES = 255;
+
+/** The §2 rejection list: C0 controls and DEL, in any component. */
+const CONTROL = /[\u0000-\u001f\u007f]/;
+
+const SEPARATOR = /[\\/]/;
+
+const encoder = new TextEncoder();
+
+/** Why a name is refused, as a closed set the dictionary maps one key each. */
+export type NameProblem = 'empty' | 'separator' | 'control' | 'dot' | 'space' | 'trailingDot' | 'tooLong';
+
+export type NameCheck = { ok: true; name: string } | { ok: false; reason: NameProblem };
+
+/**
+ * The last path component, treating both separators the way a browser hands a dropped or
+ * picked file over: `<input type=file>` yields `C:\fakepath\photo.png` on one platform and
+ * `/home/u/photo.png` on another, and the panel takes the name, never the path.
+ */
+export function baseName(raw: string): string {
+  const cut = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+  return cut === -1 ? raw : raw.slice(cut + 1);
+}
+
+/**
+ * The §2 syntactic rules, on one candidate name. `stripPath` is true for an uploaded file's
+ * browser-supplied name (a full path may arrive) and false for a typed name, where a
+ * separator is itself a refusal — the dialog creates one entry and must not build a path.
+ * NFC-normalise first, as the server does per component, so one file rather than two.
+ */
+export function checkName(raw: string, stripPath: boolean): NameCheck {
+  const name = (stripPath ? baseName(raw) : raw).normalize('NFC');
+  if (name === '') return { ok: false, reason: 'empty' };
+  if (!stripPath && SEPARATOR.test(name)) return { ok: false, reason: 'separator' };
+  if (CONTROL.test(name)) return { ok: false, reason: 'control' };
+  if (name === '.' || name === '..') return { ok: false, reason: 'dot' };
+  // Leading or trailing whitespace: the server trims, which would silently rename.
+  if (name.trim() !== name) return { ok: false, reason: 'space' };
+  // A trailing dot is invisible, uncomparable, and refused by the server for the same reason.
+  if (name.endsWith('.')) return { ok: false, reason: 'trailingDot' };
+  if (encoder.encode(name).length > NAME_MAX_BYTES) return { ok: false, reason: 'tooLong' };
+  return { ok: true, name };
+}
+
+/**
+ * The dictionary key for any failure the file routes can produce. One mapping, used by every
+ * catch in the browser: an `ApiError`'s closed-set code becomes `error.<camelCase>`, which
+ * the dictionary has in both languages. Anything else falls back to `error.unknown` rather
+ * than a server-written sentence; `server_error` folds onto the long-standing `error.server`.
+ */
+export function errorKeyOf(err: unknown): TranslationKey {
+  if (err instanceof NetworkError) return 'error.network';
+  if (!(err instanceof ApiError)) return 'error.unknown';
+  if (err.code === 'server_error') return 'error.server';
+  const key = `error.${err.code.replace(/_(\w)/g, (_, letter: string) => letter.toUpperCase())}`;
+  return key in en ? (key as TranslationKey) : 'error.unknown';
+}
+
+/** A workspace-relative path from its parts. The listing's only path builder. */
+export function joinPath(dir: string, name: string): string {
+  return dir === '' ? name : `${dir}/${name}`;
+}
+
+/** The directory a path lives in, as the listing's own addressing: `''` for the root. */
+export function parentPath(path: string): string {
+  const cut = path.lastIndexOf('/');
+  return cut === -1 ? '' : path.slice(0, cut);
+}
+
+/**
+ * What the name cell may open: a directory is navigated into, a file opens in the editor.
+ * A symlink is listed and deletable but never opened — following one out of the workspace
+ * is the containment hazard — and `'other'` (a device, a socket) is listed and nothing else.
+ */
+export function canOpen(entry: FileEntry): boolean {
+  return entry.kind === 'file' || entry.kind === 'dir';
+}
+
+/** Directories first, then by name — the order the server's own pages arrive in. */
+export function compareEntries(a: FileEntry, b: FileEntry): number {
+  const aDir = a.kind === 'dir';
+  const bDir = b.kind === 'dir';
+  if (aDir !== bDir) return aDir ? -1 : 1;
+  return a.name.localeCompare(b.name);
+}
+
+/**
+ * Merge a freshly fetched page into what is already listed, by name. The listing paginates
+ * at 1000 entries and "load more" appends, while a save, an upload or a rename may already
+ * have put a row on screen that the next page contains again — one row per name, keyed, is
+ * what keeps the table from showing one file twice with two different sizes.
+ */
+export function mergeEntries(
+  existing: readonly FileEntry[],
+  incoming: readonly FileEntry[],
+): FileEntry[] {
+  const byName = new Map(existing.map((entry) => [entry.name, entry] as const));
+  for (const entry of incoming) byName.set(entry.name, entry);
+  return [...byName.values()].sort(compareEntries);
+}

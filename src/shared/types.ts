@@ -691,3 +691,49 @@ export const FailureReason = {
 export type FailureReasonName = (typeof FailureReason)[keyof typeof FailureReason];
 
 export type AuditOutcome = 'success' | 'failure';
+
+// ── Files (M2.3) ─────────────────────────────────────────────────────────
+
+/**
+ * The wire shapes of `docs/FILES.md` §5 and §8, declared on the shared side of the
+ * contract exactly like the project shapes above — so the client's file browser is
+ * type-checked against what the server actually serialises, and a route that changed a
+ * field name would not compile rather than blanking a column.
+ *
+ * `FileKind` is the four-way `lstat` classification: a symlink is reported as itself
+ * and never followed, and `'other'` is a device, socket or FIFO — listed so the operator
+ * can see it exists, never opened.
+ */
+export type FileKind = 'file' | 'dir' | 'symlink' | 'other';
+
+export interface FileEntry {
+  /** The entry's name only — one `readdir` component, never a path. */
+  name: string;
+  kind: FileKind;
+  /** Bytes for a regular file; the link's own length for a symlink; not computed for a dir. */
+  bytes: number;
+  mtime: string;
+  /** The POSIX mode bits as an integer, display only. */
+  mode: number;
+}
+
+/** `GET /api/projects/:uuid/files?path=&cursor=` — one page, cursor by name. */
+export interface FileListResponse {
+  entries: FileEntry[];
+  /** Pass back as `?cursor=` for the next page. Null on the last page. */
+  nextCursor: string | null;
+}
+
+/** `GET /api/projects/:uuid/file?path=` — text contents with its strong validator. */
+export interface FileTextResponse {
+  text: string;
+  /** `"sha256-<hex>"`, and the value `PUT` must carry back in `If-Match`. */
+  etag: string;
+  bytes: number;
+}
+
+/** The body of a successful `PUT` (editor write or upload): the new validator and size. */
+export interface FileSaveResponse {
+  etag: string;
+  bytes: number;
+}

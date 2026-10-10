@@ -169,18 +169,20 @@ describe('M2.2 — the unbuilt tabs are announced, not merely invisible', () => 
         expect(tag).toContain('aria-describedby="tab-unbuilt"');
       }
     }
-    // The one real tab owns the panel and says so.
-    expect(tabs.some((tag) => tag.includes('aria-selected="true"') && !tag.includes('aria-disabled'))).toBe(
+    // The one real tab owns the panel and says so. M2.3 made Files a second real tab, so
+    // selection is written as an expression (`aria-selected={tab === …}`) rather than as a
+    // literal: this looks for the expression, and for a tab that is not also aria-disabled.
+    expect(tabs.some((tag) => tag.includes('aria-selected={') && !tag.includes('aria-disabled'))).toBe(
       true,
     );
-    // The reason is published once, not six times, and it is in the accessibility tree.
+    // The reason is published once, not five times, and it is in the accessibility tree.
     expect(body).toContain('id="tab-unbuilt"');
     expect(body).toContain('className="visually-hidden"');
   });
 
   it('labels each unbuilt tab with the milestone that will build it', () => {
+    // M2.3 moved `project.tabFiles` out of this list and into a real tab with its own panel.
     const expected: [string, string][] = [
-      ['project.tabFiles', 'M2.3'],
       ['project.tabPortability', 'M2.4'],
       ['project.tabTelegram', 'M2.5'],
       ['project.tabSettings', 'M2.6'],
@@ -190,7 +192,7 @@ describe('M2.2 — the unbuilt tabs are announced, not merely invisible', () => 
     for (const [key, milestone] of expected) {
       expect(body, `${key} ${milestone}`).toContain(`['${key}', '${milestone}']`);
     }
-    expect([...body.matchAll(/\['project\.tab\w+', 'M[\d.]+'\]/g)]).toHaveLength(6);
+    expect([...body.matchAll(/\['project\.tab\w+', 'M[\d.]+'\]/g)]).toHaveLength(5);
   });
 });
 

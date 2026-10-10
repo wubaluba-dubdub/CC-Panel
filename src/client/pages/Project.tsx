@@ -1,13 +1,17 @@
 import { useEffect, useState } from 'react';
-import { Badge, Card, Notice } from '../components/ui.js';
+import { Badge, Button, Card, Dialog, Notice } from '../components/ui.js';
 import { KeyValueTable } from '../components/Table.js';
 import { Ltr } from '../components/Ltr.js';
 import { Time } from '../components/Time.js';
 import { useLocale } from '../i18n/index.js';
 import { ApiError, getProject } from '../lib/api.js';
 import { PROJECT_SUMMARY_TABLE } from '../lib/table.js';
+import { FileBrowser } from './files/FileBrowser.js';
 import type { TranslationKey } from '../i18n/en.js';
 import type { ProjectDto } from '../../shared/types.js';
+
+/** Which of the two built panels is on screen. The five unbuilt tabs select nothing. */
+type Tab = 'summary' | 'files';
 
 /**
  * One project, addressed by its uuid.
@@ -17,18 +21,21 @@ import type { ProjectDto } from '../../shared/types.js';
  * request path and no link: a rename is a database write, so it must never be able to invalidate
  * a URL somebody has open, a bookmark, or the tab the operator is reading.
  *
- * ── Six tabs, five of them not built ────────────────────────────────────────
+ * ── Seven tabs, five of them not built ────────────────────────────────────────
  * An unbuilt capability is a **disabled tab** rather than a missing one, so the shape of the
  * screen tells the operator what is coming and where. The pattern is the ARIA one for a tablist
  * with unavailable tabs: `aria-disabled="true"` and never the `disabled` attribute, because
  * `disabled` takes the control out of the tab order and a screen-reader user would then never
  * learn the tab exists. Each of them carries one shared `aria-describedby` pointing at a single
- * visually hidden sentence, so the reason is announced with the tab rather than published six
+ * visually hidden sentence, so the reason is announced with the tab rather than published five
  * times on the page.
  *
- * There is no roving tabindex. Exactly one panel exists, so arrow-key movement between six
- * controls that all do nothing would be a keyboard interaction that leads nowhere; every tab is
- * in the natural Tab order and the one real tab owns the panel through `aria-controls`.
+ * ── Two panels, and the one that is off screen is also unmounted ──────────────
+ * Both panels exist — `aria-controls` must always name an element that is there — and the
+ * inactive one carries `hidden`; the Files panel mounts its browser only while active, so
+ * "leave without saving" is honest: confirming discards the text for real. `dirty` is the
+ * only shared state, and there is no roving tabindex — five controls that do nothing are
+ * not a keyboard interaction, so the unbuilt tabs sit in the natural Tab order.
  */
 export function Project({
   uuid,
@@ -41,6 +48,11 @@ export function Project({
   const [project, setProject] = useState<ProjectDto | null>(null);
   /** The closed set of ways this screen fails, so the render never invents a message. */
   const [failure, setFailure] = useState<'not_found' | 'network' | null>(null);
+  const [tab, setTab] = useState<Tab>('summary');
+  /** The Files editor holds text nothing has written yet. Owned by `FileBrowser`'s mirror. */
+  const [dirty, setDirty] = useState(false);
+  /** The tab that was asked for and is waiting behind the leave-without-saving question. */
+  const [tabLeave, setTabLeave] = useState<Tab | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -58,6 +70,28 @@ export function Project({
       live = false;
     };
   }, [uuid]);
+
+  /**
+   * The one way a tab changes, and the one place the dirty question is asked — *before*
+   * the panel unmounts rather than after its text is already gone.
+   */
+  const switchTab = (next: Tab): void => {
+    if (next === tab) return;
+    if (dirty) {
+      setTabLeave(next);
+      return;
+    }
+    setTab(next);
+  };
+
+  const confirmTabLeave = (): void => {
+    const next = tabLeave;
+    setTabLeave(null);
+    if (next === null) return;
+    // Discard is literal: the flag drops first, so nothing comes back half-saved later.
+    setDirty(false);
+    setTab(next);
+  };
 
   if (failure === 'not_found') {
     return (
@@ -102,11 +136,23 @@ export function Project({
           type="button"
           role="tab"
           id="tab-summary"
-          className="tab tab-on"
-          aria-selected="true"
+          className={tab === 'summary' ? 'tab tab-on' : 'tab'}
+          aria-selected={tab === 'summary'}
           aria-controls="panel-summary"
+          onClick={() => switchTab('summary')}
         >
           {t('project.tabSummary')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-files"
+          className={tab === 'files' ? 'tab tab-on' : 'tab'}
+          aria-selected={tab === 'files'}
+          aria-controls="panel-files"
+          onClick={() => switchTab('files')}
+        >
+          {t('project.tabFiles')}
         </button>
         {UNBUILT.map(([key, milestone]) => (
           <button
@@ -132,6 +178,7 @@ export function Project({
         id="panel-summary"
         aria-labelledby="tab-summary"
         tabIndex={0}
+        hidden={tab !== 'summary'}
       >
         <Card wide>
           <KeyValueTable
@@ -163,13 +210,41 @@ export function Project({
           <p className="hint">{t('project.slugIsLabel')}</p>
         </Card>
       </div>
+
+      <div
+        className="tabpanel"
+        role="tabpanel"
+        id="panel-files"
+        aria-labelledby="tab-files"
+        tabIndex={0}
+        hidden={tab !== 'files'}
+      >
+        {tab === 'files' ? (
+          <Card wide>
+            <FileBrowser uuid={uuid} onDirtyChange={setDirty} />
+          </Card>
+        ) : null}
+      </div>
+
+      <Dialog
+        open={tabLeave !== null}
+        onClose={() => setTabLeave(null)}
+        title={t('files.leaveTitle')}
+      >
+        <Notice kind="warn">{t('files.leaveWarn')}</Notice>
+        <div className="row">
+          <Button kind="danger" onClick={confirmTabLeave}>
+            {t('files.leaveConfirm')}
+          </Button>
+          <Button onClick={() => setTabLeave(null)}>{t('common.cancel')}</Button>
+        </div>
+      </Dialog>
     </>
   );
 }
 
 /** The tabs that are specified but not built: the label key and the milestone that builds it. */
 const UNBUILT: readonly (readonly [TranslationKey, string])[] = [
-  ['project.tabFiles', 'M2.3'],
   ['project.tabPortability', 'M2.4'],
   ['project.tabTelegram', 'M2.5'],
   ['project.tabSettings', 'M2.6'],

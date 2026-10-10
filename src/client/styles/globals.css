@@ -651,6 +651,100 @@ bdi {
   pointer-events: none;
 }
 
+/* ── The file browser ──────────────────────────────────────────────────────
+ * The Files tab of a project: a toolbar, the breadcrumb, the table, and — *under* the
+ * listing, deliberately, so a dirty editor can warn before another file opens — the
+ * editor. Everything is flex or grid with logical gaps and logical alignment; there is
+ * not one direction-dependent property here, because the screen mirrors for Persian by
+ * the same rules rather than by a second stylesheet.
+ */
+.files-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  margin-block-end: var(--s3);
+}
+
+/* The breadcrumb: root first, then one button per directory component, a slash between
+ * them — each stop the same link-styled button the name cell uses, because each navigates. */
+.files-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+  margin-block-end: var(--s3);
+  font-size: var(--text-sm);
+}
+
+/* The name cell: a real `<button>` that reads as a link, because it navigates. */
+.files-name {
+  font: inherit;
+  color: var(--accent);
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-align: start;
+  text-decoration: underline;
+  text-decoration-color: var(--hairline-strong);
+  text-decoration-thickness: var(--border-w);
+}
+
+.files-name:hover {
+  color: var(--accent-bright);
+}
+
+/* The action row under an expanded entry, and the editor's own toolbar reuses the bar. */
+.files-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+/* The upload batch: one line per file, its status announced in words at the end. */
+.files-uploads {
+  display: grid;
+  gap: var(--s1);
+  margin-block-end: var(--s3);
+}
+
+.files-upload-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+  font-size: var(--text-sm);
+}
+
+/* The editor, below the listing: its own label, not `.field` — that measure caps a password. */
+.files-editor {
+  display: grid;
+  gap: var(--s2);
+  margin-block-start: var(--s4);
+}
+
+.files-editor label {
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+}
+
+.files-editor textarea {
+  font: inherit;
+  font-family: var(--font-mono);
+  color: var(--ink-primary);
+  background: var(--bg);
+  border: var(--border-w) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  padding: var(--s2) var(--s3);
+  inline-size: 100%;
+  min-block-size: 40vh;
+  /* The block axis: vertical resizing does not flip with the document's direction. */
+  resize: vertical;
+  tab-size: 2;
+}
+
 /* ── Notices ──────────────────────────────────────────────────────────────
  * Colour is never the only signal: each carries its own word, because a red border alone is
  * invisible to a colour-blind operator and to a screen reader.
@@ -740,6 +834,10 @@ bdi {
 
 .table-projects {
   min-inline-size: 109ch;
+}
+
+.table-files {
+  min-inline-size: 93ch;
 }
 
 col.col-expander {
