@@ -71,6 +71,10 @@ const FAILURES: {
     too_large: { status: 413, code: 'too_large' },
     precondition_required: { status: 428, code: 'precondition_required' },
     stale_version: { status: 412, code: 'stale_version' },
+    // The §2 hardlink rule: the path *is* inside the workspace, but the file it names has
+    // another name somewhere on disk, so it is refused exactly like a path that left — same
+    // 403, same closed-set wire code, and nothing in the body beyond the fixed text.
+    hardlinked: { status: 403, code: 'path_refused' },
     io_failed: { status: 507, code: 'io_failed' },
   },
   path: {

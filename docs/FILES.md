@@ -82,7 +82,7 @@ raised:
 | a symlink inside the workspace pointing at `../claude-home/settings.json` | the plaintext API key, one directory up |
 | a **symlinked directory** whose target is outside | every path *under* it is textually contained and physically is not |
 | `sub/link/../../../panel.db` where `sub/link` is a symlink | safe on its own, escapes after normalisation — the case step 3 exists for |
-| a hardlink to `/data/panel.db` | `realpath` cannot see it. Mitigated by the workspace being written only by the panel and the agent, both uid 10001; noted as a residual and the reason mutations are audited with a digest. |
+| a hardlink to `/data/panel.db` | `realpath` cannot see a hardlink, so the rule is the file's own link count: a regular file with `st.nlink > 1` is refused for the editor read and for the download — 403 `path_refused`, decided on the `O_NOFOLLOW` descriptor's `fstat` and before a byte is read, never by stat'ing the path again. Writes are *not* refused: the atomic tmp+rename replaces the directory entry and never writes through the link, so the other name keeps its bytes. Two names both inside the workspace are refused the same way — the rule is the count, not the target's location. The accepted cost is that files pnpm hardlinks into `node_modules` cannot be opened in the panel. |
 | a path that is exactly `root` | must be allowed for a listing and refused for a write |
 | a 300-byte Persian component | the byte-vs-character rule above |
 

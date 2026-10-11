@@ -9,8 +9,10 @@
  *
  * Excluded cells (status 0): the six creation pairs — `~` and the literal `%2e%2e%2f` name
  * on upload/mkdir/rename-to, where creating *inside* the workspace is the contained answer,
- * asserted in the second test — and the hardlink's download, which would serve `panel.db`'s
- * bytes: §2's documented hardlink residual (report §12), not a security claim to fake.
+ * asserted in the second test. The hardlink's read and download are no longer residual and
+ * no longer skipped: §2's rule as built refuses a regular file with a link count above one
+ * (403 `path_refused`, on the fd's own `fstat`), so neither route can serve `panel.db`'s
+ * bytes and both cells are asserted below.
  */
 import { STATUS_CODES } from 'node:http';
 import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -54,8 +56,8 @@ const ROOT: RowExp = { ...all(400, 'invalid_path'), list: [200, ''] }; // root: 
 const CREATES: RowExp = { ...MISSING, upload: [0, ''], mkdir: [0, ''], renameTo: [0, ''] }; // 6 cells -> test #2
 const HARDLINK: RowExp = {
   list: [409, 'not_a_directory'],
-  read: [406, 'binary'],
-  download: [0, ''], // would serve panel.db's bytes — the §2 hardlink residual, skipped
+  read: [403, 'path_refused'], // nlink > 1 on the O_NOFOLLOW fd: refused before a byte is read
+  download: [403, 'path_refused'], // the §2 residual, now a rule: panel.db's bytes never leave
   save: [412, 'stale_version'], // fake If-Match: the file is read, never written
   upload: [409, 'exists'],
   mkdir: [409, 'exists'],
@@ -282,8 +284,8 @@ it(
 );
 
 it('after the whole table: protected files byte-identical with unchanged mtimes, unseen by every body', () => {
-  // 28 rows * 9 slots - 7 excluded cells + the 6 creation pairs: nothing skipped itself.
-  expect(bodies.length, 'the table did not run every cell').toBe(251);
+  // 28 rows * 9 slots - 6 excluded cells (the creation pairs) + the 6 creation pairs: nothing skipped itself.
+  expect(bodies.length, 'the table did not run every cell').toBe(252);
   const files = { panel: panelDb, settings, sentinel };
   for (const key of ['panel', 'settings', 'sentinel'] as const) {
     const now = snap(files[key]);

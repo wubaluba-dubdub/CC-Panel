@@ -305,7 +305,8 @@ export const en = {
     'That name or path is not allowed: no separators, no control characters, no leading or trailing spaces, and no trailing dot.',
   'error.invalidText': 'That text could not be decoded as text.',
   'error.symlinkRefused': 'A symbolic link is in the path. The panel does not follow links out of the workspace.',
-  'error.pathRefused': 'That path resolves outside the workspace.',
+  'error.pathRefused':
+    'That path resolves outside the workspace, or is a second name for a file that also lives elsewhere on disk, so the panel will not serve it.',
   'error.notAFile': 'That is not a file.',
   'error.notADirectory': 'That is not a folder.',
   'error.exists': 'Something with that name already exists.',

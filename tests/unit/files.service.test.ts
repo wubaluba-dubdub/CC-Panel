@@ -6,7 +6,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -650,8 +650,67 @@ describe('15 · a credential-shaped path', () => {
   });
 });
 
+describe('16 · hardlinks', () => {
+  /** A file *outside* the workspace holding bytes the panel must never hand over. */
+  const SECRET = 'm23-hardlink-secret';
+  let outside: string;
+  let outsideBytes: Buffer;
+  let outsideInode: number;
+
+  beforeEach(() => {
+    outside = join(dataDir, 'panel.db');
+    writeFileSync(outside, SECRET, { mode: NEW_FILE_MODE });
+    outsideBytes = readFileSync(outside);
+    outsideInode = statSync(outside).ino;
+    linkSync(outside, join(ws, 'hardlink-db'));
+  });
+
+  it('refuses the editor read and the download of a hardlink, and serves no byte of it', async () => {
+    await fileRefused(files.readText(uuid, 'hardlink-db'), 'hardlinked');
+    await fileRefused(files.openDownload(uuid, 'hardlink-db'), 'hardlinked');
+    // The rule is the link count and never the target's location: two names *inside* the
+    // workspace are refused exactly the same way, in both directions.
+    write('twin-a.txt', 'twin');
+    linkSync(join(ws, 'twin-a.txt'), join(ws, 'twin-b.txt'));
+    await fileRefused(files.readText(uuid, 'twin-b.txt'), 'hardlinked');
+    await fileRefused(files.openDownload(uuid, 'twin-a.txt'), 'hardlinked');
+    // Nothing was served and nothing was changed: the refused reads returned no value at
+    // all, the only strings that escaped are in `seen`, and §17 proves those are fixed.
+    for (const message of seen) expect(message).not.toContain(SECRET);
+    expect(readFileSync(outside, 'utf8')).toBe(SECRET);
+    expect(bytes('twin-a.txt').toString()).toBe('twin');
+    expect(tmpLeft()).toEqual([]);
+    expect(auditRows()).toHaveLength(0); // a refused download is not a download
+  });
+
+  it('serves a file with a link count of one, read and download alike', async () => {
+    write('plain.txt', 'plain');
+    const content = await files.readText(uuid, 'plain.txt');
+    expect(content.text).toBe('plain');
+    const download = await files.openDownload(uuid, 'plain.txt');
+    const chunks: Buffer[] = [];
+    for await (const chunk of download.stream) chunks.push(Buffer.from(chunk));
+    expect(Buffer.concat(chunks).toString()).toBe('plain');
+    expect(auditRows().map((r) => r.event)).toEqual(['file.downloaded']);
+  });
+
+  it('still saves through the link name: the rename replaces the entry, so the other name is untouched', async () => {
+    const saved = await files.writeText(uuid, 'hardlink-db', 'replaced', etagOf(outsideBytes));
+    expect(saved).toEqual({ etag: etagOf(Buffer.from('replaced')), bytes: 'replaced'.length });
+    // The other name keeps its bytes, its inode and its link count: tmp+rename swapped the
+    // workspace's directory entry and never wrote through the link it had been given.
+    expect(readFileSync(outside)).toEqual(outsideBytes);
+    expect(statSync(outside).ino).toBe(outsideInode);
+    expect(statSync(outside).nlink).toBe(1);
+    expect(statSync(join(ws, 'hardlink-db')).nlink).toBe(1);
+    expect(bytes('hardlink-db').toString()).toBe('replaced');
+    expect(tmpLeft()).toEqual([]);
+    expect(auditRows().map((r) => r.event)).toEqual(['file.written']);
+  });
+});
+
 // Kept last on purpose: it asserts over every message collected by the describes above.
-describe('16 · error hygiene', () => {
+describe('17 · error hygiene', () => {
   it('never lets a path, the temp root, or an errno into a FileError or PathEscape message', async () => {
     mkdirSync(join(ws, 'dir')); write('file.txt', 'x');
     await fileRefused(files.list(uuid, 'dir/inner'), 'not_found');
@@ -666,7 +725,8 @@ describe('16 · error hygiene', () => {
       'project not found', 'not found', 'not a regular file', 'not a directory', 'already exists',
       'directory not empty', 'binary file', 'file too large for the editor', 'file too large',
       'if-match required', 'stale version', 'unsupported file kind', 'invalid path', 'outside root',
-      'symlink refused', 'root itself is refused', 'bad root', 'audit meta contains something shaped like a credential',
+      'symlink refused', 'root itself is refused', 'bad root', 'file is hardlinked',
+      'audit meta contains something shaped like a credential',
     ]);
     for (const message of seen) {
       expect(fixed.has(message), `message carries more than its code: ${JSON.stringify(message)}`).toBe(true);

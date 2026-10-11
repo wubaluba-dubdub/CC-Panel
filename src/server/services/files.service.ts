@@ -23,7 +23,7 @@ import { ProjectStoreService } from './project-store.service.js';
 export type FileErrorCode =
   | 'project_not_found' | 'not_found' | 'not_a_file' | 'not_a_directory' | 'exists' | 'not_empty'
   | 'binary' | 'too_large_for_editor' | 'too_large' | 'precondition_required' | 'stale_version'
-  | 'unsupported_kind' | 'io_failed';
+  | 'unsupported_kind' | 'io_failed' | 'hardlinked';
 /** Fixed text per code. Never the root, the path, the input, or errno's own words. */
 const MESSAGE: Readonly<Record<FileErrorCode, string>> = {
   project_not_found: 'project not found', not_found: 'not found', not_a_file: 'not a regular file',
@@ -31,7 +31,7 @@ const MESSAGE: Readonly<Record<FileErrorCode, string>> = {
   binary: 'binary file', too_large_for_editor: 'file too large for the editor',
   too_large: 'file too large', precondition_required: 'if-match required',
   stale_version: 'stale version', unsupported_kind: 'unsupported file kind',
-  io_failed: 'storage error',
+  io_failed: 'storage error', hardlinked: 'file is hardlinked',
 };
 /** The only error this module throws itself. `code` is what a caller branches on. */
 export class FileError extends Error {
@@ -140,6 +140,20 @@ async function lstatOrNull(path: string): Promise<Stats | null> {
 const fstatFd = promisify(fstat);
 async function fstatOf(fh: FileHandle): Promise<Stats> {
   try { return await fstatFd(fh.fd); } catch (err) { throw asServiceError(err); }
+}
+/**
+ * fstat of the descriptor, plus the hardlink rule (docs/FILES.md §2): a **regular** file
+ * whose link count is above one is not served — neither its text to the editor nor its
+ * bytes as a download. `st.nlink` is read off the fd `O_NOFOLLOW` opened and before any
+ * byte of the file is, so the path is never stat'ed a second time and the check has no
+ * TOCTOU window; a `link(2)` that lands *after* this fstat only adds a name for the bytes
+ * already being read, never a different file. Directories are exempt by construction —
+ * every subdirectory names its parent, so theirs is always at least two.
+ */
+async function fstatServed(fh: FileHandle): Promise<Stats> {
+  const st = await fstatOf(fh);
+  if (st.isFile() && st.nlink > 1) throw new FileError('hardlinked');
+  return st;
 }
 /** A close that fails must not replace the error already on its way out. */
 const closeQuietly = (fh: FileHandle): Promise<void> => fh.close().catch(() => undefined);
@@ -323,7 +337,7 @@ export class FilesService {
       const { absolute } = await this.#locate(projectUuid, relativePath, 'read');
       const fh = await openNoFollow(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
       try {
-        const st = await fstatOf(fh);
+        const st = await fstatServed(fh);
         if (!st.isFile()) throw new FileError('not_a_file');
         if (st.size > EDITOR_MAX_BYTES) throw new FileError('too_large_for_editor');
         const bytes = await fh.readFile();
@@ -343,7 +357,7 @@ export class FilesService {
       const fh = await openNoFollow(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
       let handedOff = false;
       try {
-        const st = await fstatOf(fh);
+        const st = await fstatServed(fh);
         if (!st.isFile()) throw new FileError('not_a_file');
         // Hashed once over the open descriptor, so the ETag describes these bytes. No
         // size cap and no binary rule: a download is how a 40 MB file leaves the panel.
