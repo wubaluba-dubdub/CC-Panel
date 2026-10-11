@@ -484,7 +484,7 @@ Rejected, with the whole import refused rather than the entry skipped:
 | a component that is empty, or the path not being NFC-normalised | two spellings of one path, so a later containment check passes on a name that resolves elsewhere |
 | backslashes anywhere | a `\` is a legal filename byte on Linux and a separator to a Windows reader; the two disagree about where the entry lands |
 | NUL or C0/C1 control characters | truncation at the NUL in any C-level consumer, and terminal escape sequences in a filename the panel later prints |
-| a leading or trailing space or dot in any component | names that resolve differently across filesystems |
+| a leading or trailing space or dot in any component | names that resolve differently across filesystems. The leading space and the trailing space or dot are also containment rejections ([`FILES.md`](./FILES.md) §2, `validateRelativePath` in `src/server/utils/contain-path.ts`); the **leading dot is this entry list alone** — containment permits it, so `.env.example`, `.env` and `.claude/settings.json` open in the file browser and are refused only as *import entries* |
 | any entry type that is not a regular file | there is none — [§5.5](#55-why-a-bespoke-container-and-not-tar-or-zip). This row was a placeholder for a future move to `tar`; **R8 made it real**, because a ZIP or tarball of somebody's project can express every type this container cannot. See [`IMPORT.md`](./IMPORT.md) §3, which recovers most of §5.5's advantage a different way rather than implementing six rejections. |
 | a path longer than 4096 bytes, or a component longer than 255 **bytes** | the kernel's own limits. Bytes, not characters: a 200-character Persian name is 400 bytes. |
 

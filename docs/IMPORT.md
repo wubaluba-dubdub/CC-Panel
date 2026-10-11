@@ -149,7 +149,7 @@ has to be right on every code path.
 
 | Reused | From | Note |
 | :--- | :--- | :--- |
-| the entry-path rejection list | [`PORTABILITY.md` §7.1](./PORTABILITY.md#71-entry-paths) | absolute paths, `..`/`.`, empty components, non-NFC, backslashes, NUL and C0/C1, leading/trailing space or dot, 4096-byte path / 255-**byte** component |
+| the entry-path rejection list | [`PORTABILITY.md` §7.1](./PORTABILITY.md#71-entry-paths) | absolute paths, `..`/`.`, empty components, non-NFC, backslashes, NUL and C0/C1, leading/trailing space or dot, 4096-byte path / 255-**byte** component. The **leading dot** is import-side only: it is this list's rule, not containment's — [`FILES.md` §2](./FILES.md#2-the-containment-function-is-the-whole-feature) permits a leading dot, so the file browser opens `.env.example` while an import entry starting with `.` is refused |
 | the containment function | [`FILES.md` §2](./FILES.md#2-the-containment-function-is-the-whole-feature) | `resolveInProject`, including the `realpath` step. **Writing a second one for imports is not acceptable** — one implementation, one adversarial test table |
 | decompression budgets | [`PORTABILITY.md` §7.2](./PORTABILITY.md#72-decompression-limits) | total uncompressed bytes, entry count ≤ 100 000, per-entry ratio ≤ 200:1, whole-file ≤ 100:1, and a declared size that under-states reality is a hard abort |
 | the body-limit exception | [`PORTABILITY.md` §7.3](./PORTABILITY.md#73-the-body-limit-and-how-the-exception-is-scoped) | one child `register()` context, one content-type parser, one route-level `bodyLimit`, and the static scan that keeps it to one |

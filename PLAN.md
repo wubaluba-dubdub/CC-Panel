@@ -498,8 +498,9 @@ Numbered on from the list above. 32–37 are the UI half; the server half's deci
     authority, and no client-side rule is duplicated as if it were one.
 34. **A disabled milestone tab is `aria-disabled`, and there is no roving tabindex (M2.2).**
     The `disabled` attribute would take an unbuilt tab out of the tab order, so a keyboard user
-    never learns the milestone exists; all six share one visually hidden `aria-describedby`
-    naming the reason. Arrow-key roving is not adopted because the panel below the tablist is
+    never learns the milestone exists; all five share one visually hidden `aria-describedby`
+    naming the reason (five rather than six since M2.3 built the Files tab). Arrow-key roving
+    is not adopted because the panel below the tablist is
     focusable too, and a roving index that swallows Left/Right takes navigation away from it —
     written down in `docs/UI.md` §5 so the next reader does not "fix" it.
 35. **The command palette is the `<Dialog>` primitive with one new prop (M2.2).** `onBackdrop`

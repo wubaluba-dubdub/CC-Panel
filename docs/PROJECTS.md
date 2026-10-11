@@ -144,14 +144,15 @@ containing `:` (or `/`, `.`, `..`, NUL, or nothing at all) can never reach an AA
 
 ## The disabled-tab map
 
-The project screen is addressed by uuid and shows a summary today. Everything else is a
-**disabled tab** carrying the milestone that will build it, so the shape of the screen says what
-is coming and where:
+The project screen is addressed by uuid and shows a summary and the **Files** tab — the file
+browser, built in M2.3 ([`FILES.md`](./FILES.md)). The other five tabs are **disabled tabs**,
+each carrying the milestone that will build it, so the shape of the screen says what is coming
+and where:
 
 | Tab | Milestone |
 | --- | --- |
 | Summary | built here |
-| Files | M2.3 |
+| Files | built in M2.3 |
 | Portability | M2.4 |
 | Telegram | M2.5 |
 | Settings and credentials | M2.6 |
@@ -159,5 +160,5 @@ is coming and where:
 | Terminal | M3 |
 
 Each unbuilt tab is `aria-disabled="true"` — never the `disabled` attribute, which would take it
-out of the tab order and hide it from a keyboard user — and all six share one visually hidden
+out of the tab order and hide it from a keyboard user — and all five share one visually hidden
 `aria-describedby` naming the reason.

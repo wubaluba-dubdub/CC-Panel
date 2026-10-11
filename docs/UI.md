@@ -633,13 +633,14 @@ be told, after a real Windows check, that a web page cannot promise one.
 
 ### Tabs
 
-The project screen has seven of them, six disabled. The rules:
+The project screen has seven of them: two live (Summary and Files) and five disabled. The rules:
 
 - `role="tablist"` / `role="tab"` / `role="tabpanel"`, with `aria-controls` from each tab to its
-  panel and `aria-labelledby` back. The summary tab is the only one that is `aria-selected`.
+  panel and `aria-labelledby` back. Only the **selected** tab is `aria-selected` — Summary on
+  entry, Files once that tab is chosen; the five unbuilt ones are always `"false"`.
 - **An unbuilt tab is `aria-disabled="true"`, never the `disabled` attribute.** `disabled` takes
   the control out of the tab order, so a keyboard user would never learn the milestone exists.
-  All six share one visually hidden `aria-describedby` naming the reason, rather than six
+  All five share one visually hidden `aria-describedby` naming the reason, rather than five
   copies of the same sentence.
 - **An unbuilt tab also *looks* unbuilt, in three states.** Colour alone could not say so,
   because an unselected-but-available tab is the same tertiary ink: the available tab sits at

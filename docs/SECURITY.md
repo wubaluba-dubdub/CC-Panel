@@ -626,7 +626,7 @@ Ordered, again, by what would be most damaging to discover late.
     name, in an LTR island, and it never reaches the pre-login surface or a cacheable asset —
     `tests/integration/build.test.ts` asserts exactly this.
 47. **The project screen's disabled tabs are focusable and explain themselves.** Tab into the
-    project screen: *Summary* must be the selected tab, and the six unbuilt tabs must each take
+    project screen: *Summary* must be the selected tab, and the five unbuilt tabs must each take
     focus, announce `aria-disabled`, and point at one shared reason ("This milestone is not
     built yet"). A tab that cannot receive focus is a tab a keyboard user never learns exists;
     `disabled` (the attribute) would do exactly that, which is why the code uses
