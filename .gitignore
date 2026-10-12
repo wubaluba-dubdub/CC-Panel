@@ -22,6 +22,10 @@ data/
 # Test coverage
 coverage/
 
+# Playwright output (traces, failures, reports)
+test-results/
+playwright-report/
+
 # OS junk
 .DS_Store
 Thumbs.db

@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json",
     "lint": "eslint src tests --ext .ts,.tsx",
     "test": "node --env-file=.env node_modules/vitest/vitest.mjs run",
+    "test:e2e": "npm run build && playwright test",
     "test:watch": "node --env-file=.env node_modules/vitest/vitest.mjs",
     "verify:image": "bash scripts/verify-image.sh",
     "smoke:container": "bash scripts/container-smoke.sh",
@@ -43,6 +44,7 @@
     "zod": "^3.23.0"
   },
   "devDependencies": {
+    "@playwright/test": "1.63.0",
     "@types/better-sqlite3": "^7.0.0",
     "@types/node": "^20.0.0",
     "@types/react": "19.2.7",
