@@ -158,6 +158,21 @@ describe('M2.3 — the file browser keeps to its own side of the wire', () => {
     // Delete is a question with both versions named, never a browser confirm().
     expect(listing).toContain('deleteTitle');
   });
+
+  it('takes a row’s controls from the helper the unit tests drive, not from kind checks', () => {
+    const listing = client('pages/files/FileBrowser.tsx');
+    // The rule lives once, in lib/files.ts: the JSX renders the flags it returns.
+    expect(listing).toContain('actionsFor(entry.kind)');
+    expect(listing).toContain('{act.download ?');
+    expect(listing).toContain('{act.rename ?');
+    expect(listing).toContain('{act.delete ?');
+    // The shape this replaced — a kind comparison per button, and a delete handed to every
+    // row that reached the block — is gone rather than narrowed.
+    expect(listing).not.toContain("entry.kind === 'file' || entry.kind === 'dir'");
+    expect(listing).not.toContain('entry.kind !== ');
+    // A symlink row carries no controls and the note that says so; that pair is the whole row.
+    expect(listing).toContain("t('files.symlinkNote')");
+  });
 });
 
 describe('M2.3 — a refused save shows both versions before anything is written', () => {

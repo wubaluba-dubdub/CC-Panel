@@ -16,6 +16,7 @@ import {
 import {
   EDITOR_MAX_BYTES,
   NAME_MAX_BYTES,
+  actionsFor,
   baseName,
   canOpen,
   checkName,
@@ -422,9 +423,14 @@ describe('loadConflict — the one read the comparison is allowed to make', () =
   });
 });
 
-/** The §2 rejection list's two invisible members, spelled out rather than pasted in. */
+/** The §2 rejection list's invisible members, spelled out rather than pasted in. */
 const NUL = String.fromCharCode(0);
 const DEL = String.fromCharCode(0x7f);
+/** C1, the range the server's `contain-path.ts` refuses and the client used not to. */
+const NEL = String.fromCharCode(0x85);
+const APC = String.fromCharCode(0x9f);
+/** U+00A0: whitespace, but neither C0, DEL nor C1 — the set stops where the server's does. */
+const NBSP = String.fromCharCode(0xa0);
 
 describe('the rules the browser applies before any request goes out', () => {
   it('refuses every name the server would refuse, with the reason it will show', () => {
@@ -434,6 +440,9 @@ describe('the rules the browser applies before any request goes out', () => {
       ['a\\b', 'separator'],
       [`a${NUL}b`, 'control'],
       [`bell${DEL}`, 'control'],
+      // The C1 range the server's `contain-path.ts` refuses: NEL and the last of it.
+      [`nel${NEL}`, 'control'],
+      [`c1${APC}`, 'control'],
       ['.', 'dot'],
       ['..', 'dot'],
       [' lead', 'space'],
@@ -446,6 +455,13 @@ describe('the rules the browser applies before any request goes out', () => {
     for (const [raw, reason] of refused) {
       expect(checkName(raw, false), JSON.stringify(raw)).toEqual({ ok: false, reason });
     }
+  });
+
+  it('accepts a no-break space and a Persian name — neither is a control character', () => {
+    // U+00A0 is outside the set the server matches (C0 + DEL + C1), so refusing it here
+    // would be a rule the panel's own names would then have to obey.
+    expect(checkName(`a${NBSP}b.txt`, false)).toEqual({ ok: true, name: `a${NBSP}b.txt` });
+    expect(checkName('یادداشت.txt', false)).toEqual({ ok: true, name: 'یادداشت.txt' });
   });
 
   it('accepts a 255-byte Persian name and normalises a decomposed one to NFC', () => {
@@ -500,9 +516,22 @@ describe('the rules the browser applies before any request goes out', () => {
   it('opens only what the routes would open', () => {
     expect(canOpen(entry('a.txt', 'file'))).toBe(true);
     expect(canOpen(entry('docs', 'dir'))).toBe(true);
-    // A symlink is listed and deletable but never opened, and `'other'` is listed only.
+    // A symlink and an `'other'` entry are listed as text, with no action at all.
     expect(canOpen(entry('link', 'symlink'))).toBe(false);
     expect(canOpen(entry('null', 'other'))).toBe(false);
+  });
+
+  it('gives a row only the actions the routes would accept, by kind alone', () => {
+    expect(actionsFor('file')).toEqual({ open: true, download: true, rename: true, delete: true });
+    // A directory has no bytes to send, so no download; it is navigated into, not opened.
+    expect(actionsFor('dir')).toEqual({ open: true, download: false, rename: true, delete: true });
+    // Containment refuses any symlink component for every operation, and `'other'` (a
+    // device, a socket) is listed and nothing else — no action is offered to be refused.
+    expect(actionsFor('symlink')).toEqual({ open: false, download: false, rename: false, delete: false });
+    expect(actionsFor('other')).toEqual({ open: false, download: false, rename: false, delete: false });
+    // One source: the name cell's gate is the same `open` the detail row draws from.
+    expect(canOpen(entry('link', 'symlink'))).toBe(actionsFor('symlink').open);
+    expect(canOpen(entry('docs', 'dir'))).toBe(actionsFor('dir').open);
   });
 
   it('sorts directories first, and merges a fresh page by name rather than by position', () => {

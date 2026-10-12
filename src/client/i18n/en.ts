@@ -278,7 +278,7 @@ export const en = {
   'files.renamed': 'Renamed to {name}.',
   'files.uploaded': '{count} uploaded',
   'files.symlinkNote':
-    'A symbolic link: shown so it is visible, removable, and never opened or followed.',
+    'A symbolic link, listed only so it stays visible. The panel never opens, follows, renames or removes it — delete it from Claude or a terminal.',
   'files.save': 'Save',
   'files.saved': 'Saved {name}.',
   'files.unsaved': 'Unsaved changes',

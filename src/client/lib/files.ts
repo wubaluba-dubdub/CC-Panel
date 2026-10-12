@@ -1,15 +1,17 @@
 import { ApiError, NetworkError, readFile } from './api.js';
 import { en, type TranslationKey } from '../i18n/en.js';
-import type { FileEntry } from '../../shared/types.js';
+import type { FileEntry, FileKind } from '../../shared/types.js';
 
 /**
  * The file browser's pure logic: name rules, path joining, the merge that keeps a paginated
  * listing free of duplicates, and the code-to-dictionary mapping every failure goes through.
  * The rules worth testing with no DOM live here, and `tests/unit/files-client.test.ts` drives
  * every one of them — including the byte-exact case a rendered screen could only hit by
- * accident (a 255-byte Persian name accepted, a 256-byte one refused). Every rule mirrors
- * `src/server/services/files.service.ts`, applied *before* the request is sent; the server
- * is still asked every time and a disagreement fails on its side, where it should fail.
+ * accident (a 255-byte Persian name accepted, a 256-byte one refused). The control set
+ * mirrors `src/server/utils/contain-path.ts` exactly, the byte budgets mirror
+ * `src/server/services/files.service.ts`, and both are applied *before* the request goes
+ * out. The client only ever anticipates: containment and every refusal stay the server's
+ * decision, the server is still asked every time, and a disagreement fails on its side.
  */
 
 /** The editor's byte budget, mirroring `EDITOR_MAX_BYTES` in `services/files.service.ts`. */
@@ -18,8 +20,8 @@ export const EDITOR_MAX_BYTES = 2 * 1024 * 1024;
 /** Per-component name cap, in UTF-8 bytes (`docs/FILES.md` §2). */
 export const NAME_MAX_BYTES = 255;
 
-/** The §2 rejection list: C0 controls and DEL, in any component. */
-const CONTROL = /[\u0000-\u001f\u007f]/;
+/** The §2 rejection list: C0, DEL and C1 — exactly the set `contain-path.ts` matches. */
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 const SEPARATOR = /[\\/]/;
 
@@ -121,13 +123,30 @@ export function parentPath(path: string): string {
   return cut === -1 ? '' : path.slice(0, cut);
 }
 
+/** Which controls a row offers: one answer per kind, so the JSX never re-decides it. */
+export type RowActions = { open: boolean; download: boolean; rename: boolean; delete: boolean };
+
+/**
+ * The row's controls, decided by kind alone — pure, so the rule is unit-testable with no DOM.
+ * A `file` carries everything; a `dir` carries everything but download (it has no bytes to
+ * send). A symlink and `'other'` (a device, a socket) carry nothing at all: containment
+ * refuses any symlink component for every operation, so a button here would be one the
+ * server answers `403 symlink_refused` — an action offered and then refused.
+ */
+export function actionsFor(kind: FileKind): RowActions {
+  if (kind === 'file') return { open: true, download: true, rename: true, delete: true };
+  if (kind === 'dir') return { open: true, download: false, rename: true, delete: true };
+  return { open: false, download: false, rename: false, delete: false };
+}
+
 /**
  * What the name cell may open: a directory is navigated into, a file opens in the editor.
- * A symlink is listed and deletable but never opened — following one out of the workspace
- * is the containment hazard — and `'other'` (a device, a socket) is listed and nothing else.
+ * A symlink is listed as text and nothing else — following one out of the workspace is the
+ * containment hazard — and `'other'` is listed as text and nothing else. Just `open`, so a
+ * whole row answers to `actionsFor`.
  */
 export function canOpen(entry: FileEntry): boolean {
-  return entry.kind === 'file' || entry.kind === 'dir';
+  return actionsFor(entry.kind).open;
 }
 
 /** Directories first, then by name — the order the server's own pages arrive in. */

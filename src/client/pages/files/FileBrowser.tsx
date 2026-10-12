@@ -12,6 +12,7 @@ import {
   uploadFile,
 } from '../../lib/api.js';
 import {
+  actionsFor,
   baseName,
   canOpen,
   checkName,
@@ -32,11 +33,12 @@ import type { FileEntry, FileKind } from '../../../shared/types.js';
  *
  * The listing is a table and the actions a detail row (`components/Table.tsx`); the name
  * cell is a real `<button>` because it navigates. A symlink and an `'other'` entry print as
- * text — `canOpen` is the containment gate. Anything that would discard the editor's text
- * goes through `route()`, which asks the leave question only when the text is at stake;
- * `checkName` refuses a bad name in the dialog, while the server is still asked every time.
- * Uploads are one `PUT` per file, two at a time, into the folder on screen when the picker
- * opened, and each file reports its own outcome.
+ * text with no controls at all — `canOpen` and `actionsFor` are the containment gate, and
+ * both live in `lib/files.ts` where they are unit-tested. Anything that would discard the
+ * editor's text goes through `route()`, which asks the leave question only when the text is
+ * at stake; `checkName` refuses a bad name in the dialog, while the server is still asked
+ * every time. Uploads are one `PUT` per file, two at a time, into the folder on screen when
+ * the picker opened, and each file reports its own outcome.
  */
 export function FileBrowser({
   uuid,
@@ -305,22 +307,30 @@ export function FileBrowser({
         'files.colModified': <Time iso={entry.mtime} />,
       },
     };
-    // `'other'` — a device, a socket — is listed and has nothing to do: no open, no download,
-    // no rename, and a delete the routes would only refuse.
-    if (entry.kind !== 'other') {
+    // The detail row exists only where there is something in it: the controls `actionsFor`
+    // grants this kind, plus — for a symlink — the note that says why it has none. A symlink
+    // row and an `'other'` row (a device, a socket) are listed and nothing else, because an
+    // action the server refuses (`403 symlink_refused`) is not an action to offer.
+    const act = actionsFor(entry.kind);
+    const controls = act.download || act.rename || act.delete;
+    if (controls || entry.kind === 'symlink') {
       row.detail = (
         <div className="stack">
-          <div className="files-actions">
-            {entry.kind === 'file' ? (
-              <a className="btn btn-cell" href={fileDownloadUrl(uuid, path)}>{t('files.download')}</a>
-            ) : null}
-            {entry.kind === 'file' || entry.kind === 'dir' ? (
-              <Button cell disabled={busy} onClick={() => openName('rename', entry)}>{t('files.rename')}</Button>
-            ) : null}
-            <Button cell kind="danger" disabled={busy} onClick={() => setDeleteEntry(entry)}>
-              {t('files.delete')}
-            </Button>
-          </div>
+          {controls ? (
+            <div className="files-actions">
+              {act.download ? (
+                <a className="btn btn-cell" href={fileDownloadUrl(uuid, path)}>{t('files.download')}</a>
+              ) : null}
+              {act.rename ? (
+                <Button cell disabled={busy} onClick={() => openName('rename', entry)}>{t('files.rename')}</Button>
+              ) : null}
+              {act.delete ? (
+                <Button cell kind="danger" disabled={busy} onClick={() => setDeleteEntry(entry)}>
+                  {t('files.delete')}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
           {entry.kind === 'symlink' ? <p className="hint">{t('files.symlinkNote')}</p> : null}
         </div>
       );

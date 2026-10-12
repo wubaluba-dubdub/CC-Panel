@@ -308,11 +308,12 @@ other upload. *New folder* is the one that uses `POST /files/mkdir`.
 mirrors §2: NFC-normalise; for a typed name refuse any `/` or `\` (the dialog creates one
 entry and must not build a path); for a browser-supplied name take the last path component
 instead, because `<input type=file>` yields `C:\fakepath\photo.png` on one platform and
-`/home/u/photo.png` on another; then refuse control bytes, the names `.` and `..`, leading or
+`/home/u/photo.png` on another; then refuse control bytes — **C0, DEL and the C1 range
+`\u0080`-`\u009f`**, the set `contain-path.ts` matches — the names `.` and `..`, leading or
 trailing whitespace, a trailing dot, and anything over 255 UTF-8 bytes. The client's control
-set is C0 plus DEL; the server's is that **plus the C1 range `\u0080`-`\u009f`**, so the server can
-still refuse a name the client accepted — the server is the authority, and a disagreement
-fails on its side.
+set is the server's own, but it only anticipates: every name still goes to the server, which
+re-checks it behind containment, so the server remains the authority and a disagreement fails
+on its side.
 
 ### Timeouts
 
