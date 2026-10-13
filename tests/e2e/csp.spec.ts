@@ -1,5 +1,5 @@
-import { mkdir, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
 import { startPanel, type Panel } from './helpers.js';
@@ -51,6 +51,8 @@ const SAVED = 'text saved by the walk';
 const EDITED = 'text typed again before the conflict';
 const ON_DISK = 'text written to disk behind the editor';
 const PERSIAN = 'گزارش-آزمایشی.txt'.normalize('NFC');
+/** The uploaded fixture's bytes: written by step 5, read back by the download in step 6. */
+const UPLOAD_BODY = 'uploaded by the walk\n';
 const NON_EMPTY = 'keep';
 
 let panel: Panel;
@@ -65,6 +67,8 @@ const cspEvents: CspViolation[] = [];
 const cspConsole: string[] = [];
 const pageErrors: string[] = [];
 const noise: string[] = [];
+/** Where step 5 wrote the fixture it uploaded — outside the repo, as `payload()` promises. */
+let fixturePath: string | null = null;
 
 function redact(text: string): string {
   return panel.secrets().reduce((soFar, one) => soFar.split(one).join('[redacted]'), text);
@@ -304,8 +308,8 @@ test('step 4 — a stale ETag: both panes, then take the version on disk', async
 
 test('step 5 — upload a file whose name is Persian', async () => {
   startStep('5');
-  const payload = await panel.payload(PERSIAN, 'uploaded by the walk\n');
-  await page.locator('input[type="file"]').setInputFiles(payload);
+  fixturePath = await panel.payload(PERSIAN, UPLOAD_BODY);
+  await page.locator('input[type="file"]').setInputFiles(fixturePath);
   await flash('1 uploaded');
   await expect(page.getByRole('list', { name: 'Uploads in this batch' })).toContainText('Done');
   await expect(row(PERSIAN)).toBeVisible();
@@ -313,7 +317,7 @@ test('step 5 — upload a file whose name is Persian', async () => {
   await endStep();
 });
 
-test('step 6 — the download link of that file: href and download attribute', async () => {
+test('step 6 — that file downloads: href, download attribute, and the bytes Chrome saves', async () => {
   startStep('6');
   await expand(PERSIAN);
   const link = detail(PERSIAN).getByRole('link', { name: 'Download', exact: true });
@@ -322,13 +326,38 @@ test('step 6 — the download link of that file: href and download attribute', a
   const target = new URL(href ?? '', page.url());
   expect(target.origin, 'its href is same-origin').toBe(new URL(page.url()).origin);
   expect(target.pathname, 'its href addresses the download route').toContain('/download');
+  // The intent is stated on the anchor; the server's `Content-Disposition` still names the file.
+  expect(await link.getAttribute('download'), 'the download attribute names the file').toBe(PERSIAN);
+
+  const source = fixturePath;
+  if (source === null) throw new Error('the fixture step 5 uploaded is no longer there');
+  const before = page.url();
+  const dir = await mkdtemp(join(tmpdir(), 'panel-e2e-download-'));
+  try {
+    // Registered **before** the click: a navigation instead of a download fails here rather
+    // than passing quietly, and `waitForEvent` is what turns "it looks like a link" into evidence.
+    const waiting = page.waitForEvent('download', { timeout: 15_000 });
+    await link.click();
+    const download = await waiting;
+    expect(await download.failure(), 'the download finished without a failure').toBeNull();
+    expect(download.suggestedFilename(), 'the browser keeps the uploaded file name').toBe(PERSIAN);
+    const saved = join(dir, 'saved-by-chrome');
+    await download.saveAs(saved);
+    const [chromeSaved, uploaded] = await Promise.all([readFile(saved), readFile(source)]);
+    expect(chromeSaved.length, 'the saved file is as long as the fixture that was uploaded').toBe(
+      uploaded.length,
+    );
+    expect(chromeSaved.equals(uploaded), 'every saved byte is a byte the walk uploaded').toBe(true);
+    // Internally compared, so no secret-bearing URL can reach a failure message.
+    expect(page.url() === before, 'the walk never navigated away from the panel').toBe(true);
+    await expect(files()).toBeVisible();
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect(row(PERSIAN)).toBeVisible();
+    await expect(row('notes.txt')).toBeVisible();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
   await endStep();
-  // BUG, left for the architect: `src/client/pages/files/FileBrowser.tsx` renders the row's
-  // download anchor as a bare `<a href>` with no `download` attribute, so the browser
-  // navigates instead of saving. Asserted last, after the step's CSP checks, so a violation
-  // here would still fail the run rather than hide behind the expected failure.
-  test.fail(true, 'the files row download anchor carries no download attribute');
-  expect(await link.getAttribute('download'), 'the download attribute is present').not.toBeNull();
 });
 
 test('step 7 — rename dialog cancelled, delete empty, refuse non-empty', async () => {

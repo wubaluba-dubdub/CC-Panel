@@ -319,7 +319,9 @@ export function FileBrowser({
           {controls ? (
             <div className="files-actions">
               {act.download ? (
-                <a className="btn btn-cell" href={fileDownloadUrl(uuid, path)}>{t('files.download')}</a>
+                <a className="btn btn-cell" href={fileDownloadUrl(uuid, path)} download={entry.name}>
+                  {t('files.download')}
+                </a>
               ) : null}
               {act.rename ? (
                 <Button cell disabled={busy} onClick={() => openName('rename', entry)}>{t('files.rename')}</Button>

@@ -47,3 +47,13 @@ app and the walk never reloads it. That is deliberate, and it has one consequenc
 knowing before editing: **a failing step ends the walk.** Playwright restarts the worker
 after a failure, `beforeAll` boots a fresh, signed-in-from-scratch panel, and every later
 step then reports a second, unrelated failure. Read the first failure only.
+
+## The download step
+
+Step 6 is the one that proves a download rather than a link. It registers
+`page.waitForEvent('download')` **before** clicking, so a navigation instead of a save
+fails there rather than passing quietly; then it asserts `failure()` is null, that
+`suggestedFilename()` is the Persian name of the fixture step 5 uploaded, and that every
+byte Chrome saved equals a byte of that fixture. The file is saved outside the repository
+and removed in a `finally`. The page URL is compared internally before and after the
+click, so the assertion can fail without ever printing the base path.
