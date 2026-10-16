@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path';
 import type { Response as InjectResponse } from 'light-my-request';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { REQUEST_TIMEOUT_MS } from '../../src/server/app.js';
-import { asciiFilename, contentDisposition, rfc5987 } from '../../src/server/routes/files.js';
+import { asciiFilename, contentDisposition, declaredLengthExceeds, rfc5987 } from '../../src/server/routes/files.js';
 import { EDITOR_MAX_BYTES } from '../../src/server/services/files.service.js';
 import { CSRF_HEADER, csrfTokenFor } from '../../src/server/services/csrf.service.js';
 import { hashToken } from '../../src/server/services/session.service.js';
@@ -182,6 +182,151 @@ const rawCsrf = (): string => {
   if (session === null) throw new Error('no session for the enrolled account');
   return csrfTokenFor(session.id, hashToken(account.cookie));
 };
+
+/** Has the whole reply arrived — by its own framing, chunked or counted? */
+function responseComplete(raw: string): boolean {
+  const cut = raw.indexOf('\r\n\r\n');
+  if (cut < 0) return false;
+  const headText = raw.slice(0, cut);
+  const rest = raw.slice(cut + 4);
+  if (/^transfer-encoding:\s*chunked$/im.test(headText)) return /(?:^|\r\n)0\r\n\r\n/.test(rest);
+  const length = /^content-length:\s*(\d+)$/im.exec(headText);
+  if (length === null) return true; // no framed body (Node's bare 400): the head is the answer
+  return Buffer.byteLength(rest, 'latin1') >= Number(length[1]);
+}
+
+/** The reply's body, de-chunked when the reply is chunked, verbatim when it is counted. */
+function replyBody(raw: string): string {
+  const cut = raw.indexOf('\r\n\r\n');
+  if (cut < 0) return '';
+  const headText = raw.slice(0, cut);
+  const rest = raw.slice(cut + 4);
+  if (!/^transfer-encoding:\s*chunked$/im.test(headText)) return rest;
+  let out = '';
+  let restText = rest;
+  for (;;) {
+    const nl = restText.indexOf('\r\n');
+    if (nl < 0) return out;
+    const size = Number.parseInt(restText.slice(0, nl), 16);
+    if (!Number.isFinite(size) || size === 0) return out;
+    out += restText.slice(nl + 2, nl + 2 + size);
+    restText = restText.slice(nl + 2 + size + 2);
+  }
+}
+
+interface Exchange {
+  /** Everything the socket received, latin1, headers and body together. */
+  raw: string;
+  /** The status line's code, or 0 when no status line ever arrived. */
+  status: number;
+  /** How many complete status lines arrived — a keep-alive server that answered twice would show 2. */
+  responses: number;
+  body: string;
+  /** connect → the reply was complete, or null if it never was. */
+  receivedMs: number | null;
+  /** connect → the socket closed (server close or error), or null. */
+  closedMs: number | null;
+  closed: boolean;
+  /** Everything this side put on the wire: `head` alone, unless a test writes more. */
+  bytesWritten: number;
+}
+
+/**
+ * One exchange over a **real socket**, collecting the reply instead of discarding it.
+ *
+ * `openRaw` resumes a socket whose bytes nobody reads — right for "does the server cut
+ * me off", wrong for "what exactly did it answer and when". This reads the reply,
+ * measures it, and then waits *boundedly* for the close: a reply the policy says must
+ * be followed by `Connection: close` is asserted on the socket's own event, and one
+ * that carries no such promise (`closeWaitMs: 0`) resolves the moment its framing is
+ * complete. Every path ends: `timeoutMs` settles the promise with whatever arrived, so
+ * a server that goes silent fails a status assertion instead of hanging the run — and
+ * there is no fixed sleep anywhere, only socket events and bounded timers.
+ */
+async function exchange(
+  origin: string,
+  head: string,
+  opts: { send?: (socket: ReturnType<typeof connect>) => void; closeWaitMs?: number; timeoutMs?: number } = {},
+): Promise<Exchange> {
+  const target = new URL(origin);
+  const closeWaitMs = opts.closeWaitMs ?? 1500;
+  const started = Date.now();
+  return await new Promise<Exchange>((resolve) => {
+    const socket = connect(Number(target.port), target.hostname);
+    let raw = '';
+    let receivedMs: number | null = null;
+    let closedMs: number | null = null;
+    let closeTimer: NodeJS.Timeout | undefined;
+    let deadline: NodeJS.Timeout;
+    let settled = false;
+
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      if (closeTimer !== undefined) clearTimeout(closeTimer);
+      const bytesWritten = socket.bytesWritten;
+      socket.destroy();
+      const status = /^HTTP\/1\.[01] (\d{3})/.exec(raw)?.[1];
+      resolve({
+        raw,
+        status: status === undefined ? 0 : Number(status),
+        responses: (raw.match(/HTTP\/1\.[01] \d{3}/g) ?? []).length,
+        body: replyBody(raw),
+        receivedMs,
+        closedMs,
+        closed: closedMs !== null,
+        bytesWritten,
+      });
+    };
+
+    const received = (): void => {
+      receivedMs = Date.now() - started;
+      if (closedMs !== null) {
+        done();
+        return;
+      }
+      closeTimer = setTimeout(done, closeWaitMs);
+    };
+
+    deadline = setTimeout(done, opts.timeoutMs ?? 5000);
+    socket.once('connect', () => {
+      socket.write(head);
+      opts.send?.(socket);
+    });
+    socket.on('data', (chunk: Buffer) => {
+      raw += chunk.toString('latin1');
+      if (receivedMs === null && responseComplete(raw)) received();
+    });
+    socket.once('close', () => {
+      closedMs = Date.now() - started;
+      if (receivedMs !== null) done();
+    });
+    socket.once('error', () => {
+      closedMs ??= Date.now() - started;
+      done();
+    });
+  });
+}
+
+/** A well-formed headers-only request for `route`, as the admission gates must see it. */
+function uploadHead(route: string, origin: string, contentLength: string, auth: 'full' | 'no-session' | 'no-csrf' | 'bad-csrf'): string {
+  const target = new URL(origin);
+  const csrf = rawCsrf();
+  const cookie =
+    auth === 'no-session'
+      ? ''
+      : `Cookie: ${SESSION_COOKIE}=${account.cookie}; ${CSRF_COOKIE}=${auth === 'bad-csrf' ? 'not-the-token' : csrf}\r\n`;
+  const header = auth === 'no-session' || auth === 'no-csrf' ? '' : `${CSRF_HEADER}: ${auth === 'bad-csrf' ? 'not-the-token' : csrf}\r\n`;
+  return (
+    `PUT ${route} HTTP/1.1\r\n` +
+    `Host: ${target.host}\r\n` +
+    cookie +
+    header +
+    `Content-Type: application/octet-stream\r\n` +
+    `Content-Length: ${contentLength}\r\n\r\n`
+  );
+}
 
 describe('the eight file routes', () => {
   beforeEach(() => boot());
@@ -446,6 +591,160 @@ describe('the eight file routes', () => {
     expect(readdirSync(ws).filter((n) => n.endsWith('.tmp'))).toEqual([]);
   });
 
+  // ── declared-length admission (M2.3-P6b1) ──────────────────────────────────
+  //
+  // The narrow fix, over a **real socket** every time: an over-cap `Content-Length`
+  // is answered before the body is read, before the target is looked up and before
+  // any temp file exists. The properties being proven — *prompt, before the body,
+  // then a safe close, and only on this reply* — do not exist on a request whose
+  // body the transport already handed over, so `ctx.inject` cannot prove them.
+
+  it('over-cap declared length: 413 before any body byte, then the connection closes safely', async () => {
+    const origin = await listenLoopback(ctx.app);
+    const head = uploadHead(u('files', '?path=early.bin'), origin, String(ctx.env.PANEL_UPLOAD_MAX_BYTES + 1), 'full');
+    const ex = await exchange(origin, head);
+    expect(ex.status, ex.raw).toBe(413);
+    expect(JSON.parse(ex.body)).toEqual({ error: STATUS_CODES[413], code: 'too_large' });
+    expect(ex.responses, 'a connection that must not be recycled answers once').toBe(1);
+    // Seconds, not the 30-second requestTimeout this stage deliberately keeps.
+    expect(ex.receivedMs, ex.raw).not.toBeNull();
+    expect(ex.receivedMs as number).toBeLessThan(3000);
+    // Not one body byte crossed the wire: what this side wrote *is* the header block.
+    expect(ex.bytesWritten, 'no body byte was transmitted').toBe(Buffer.byteLength(head));
+    expect(ex.raw.slice(0, ex.raw.indexOf('\r\n\r\n'))).toMatch(/^connection:\s*close$/im);
+    expect(ex.closed, 'the rejected connection was not closed safely').toBe(true);
+    expect(ex.closedMs as number).toBeLessThan(3000);
+    // Nothing staged, nothing created, nothing audited.
+    expect(existsSync(join(ws, 'early.bin'))).toBe(false);
+    expect(readdirSync(ws).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+    expect(await auditMeta('file.uploaded')).toEqual([]);
+  });
+
+  it('huge declared lengths: past MAX_SAFE_INTEGER is our 413; past u64 is Node’s 400, honestly', async () => {
+    const origin = await listenLoopback(ctx.app);
+    // Both sit inside Node's framing grammar and both are absurdly over the cap —
+    // and `18446744073709551615` is the one `Number()` cannot even represent exactly.
+    for (const value of ['10000000000000000000', '18446744073709551615']) {
+      const ex = await exchange(origin, uploadHead(u('files', '?path=huge.bin'), origin, value, 'full'));
+      expect(ex.status, `${value}: ${ex.raw}`).toBe(413);
+      expect(JSON.parse(ex.body)).toEqual({ error: STATUS_CODES[413], code: 'too_large' });
+      expect(ex.receivedMs, value).not.toBeNull();
+      expect(ex.receivedMs as number).toBeLessThan(3000);
+      expect(ex.closed, value).toBe(true);
+    }
+    expect(existsSync(join(ws, 'huge.bin'))).toBe(false);
+    expect(readdirSync(ws).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+    // 10^30 does not fit the u64 content-length grammar: Node's parser refuses the
+    // *framing* with its own 400 before a handler exists to answer. That is Node's
+    // answer, not an application 413, and it is never relabelled as one.
+    const beyond = await exchange(origin, uploadHead(u('files', '?path=beyond.bin'), origin, '1000000000000000000000000000000', 'full'));
+    expect(beyond.status, beyond.raw).toBe(400);
+    expect(beyond.raw, 'Node’s parse refusal is not our too_large').not.toContain('too_large');
+    // The body is Fastify's generic `clientError` answer to a framing the Node parser
+    // refused before any route or hook ran — never the application's `{error, code}` shape.
+    const clientError = JSON.parse(beyond.body) as Record<string, unknown>;
+    expect(clientError.statusCode).toBe(400);
+    expect(clientError.code).toBeUndefined();
+    expect(beyond.responses).toBe(1);
+    expect(existsSync(join(ws, 'beyond.bin'))).toBe(false);
+  });
+
+  it('admission still wins: an over-cap header is 401 without a session and 403 without CSRF, never a bare 413', async () => {
+    const origin = await listenLoopback(ctx.app);
+    const route = u('files', '?path=gate.bin');
+    const over = String(ctx.env.PANEL_UPLOAD_MAX_BYTES + 1);
+    const anon = await exchange(origin, uploadHead(route, origin, over, 'no-session'), { closeWaitMs: 0 });
+    expect(anon.status, anon.raw).toBe(401);
+    expect(JSON.parse(anon.body)).toEqual({ error: STATUS_CODES[401], code: 'unauthenticated' });
+    expect(anon.raw, 'an anonymous request must not learn the upload cap').not.toContain('too_large');
+    const noCsrf = await exchange(origin, uploadHead(route, origin, over, 'no-csrf'), { closeWaitMs: 0 });
+    expect(noCsrf.status, noCsrf.raw).toBe(403);
+    expect(JSON.parse(noCsrf.body)).toEqual({ error: STATUS_CODES[403], code: 'csrf_invalid' });
+    expect(noCsrf.raw).not.toContain('too_large');
+    const badCsrf = await exchange(origin, uploadHead(route, origin, over, 'bad-csrf'), { closeWaitMs: 0 });
+    expect(badCsrf.status, badCsrf.raw).toBe(403);
+    expect(JSON.parse(badCsrf.body)).toEqual({ error: STATUS_CODES[403], code: 'csrf_invalid' });
+    expect(badCsrf.raw).not.toContain('too_large');
+    expect(existsSync(join(ws, 'gate.bin'))).toBe(false);
+    expect(readdirSync(ws).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('at the cap: exactly cap is admitted byte-for-byte; the same cap+1 chunked is the service byte counter', async () => {
+    await ctx.cleanup();
+    await boot({ PANEL_UPLOAD_MAX_BYTES: 1048576 });
+    expect(ctx.env.PANEL_UPLOAD_MAX_BYTES).toBe(1048576);
+    // (a) declared length == cap: admitted, and the bytes on disk are the bytes sent.
+    const atCap = Buffer.alloc(ctx.env.PANEL_UPLOAD_MAX_BYTES, 0x63);
+    const ok = await ctx.inject({ method: 'PUT', url: u('files', '?path=at-cap.bin'), cookies: cookieOf(cookie()), headers: OCTET, payload: atCap });
+    expect(ok.statusCode, ok.body).toBe(201);
+    expect(ok.json()).toEqual({ etag: sha(atCap), bytes: atCap.length });
+    const onDisk = readFileSync(join(ws, 'at-cap.bin'));
+    expect(onDisk.length).toBe(atCap.length);
+    expect(createHash('sha256').update(onDisk).digest('hex')).toBe(createHash('sha256').update(atCap).digest('hex'));
+    // (b) cap+1 with no content-length to admit: an unknown-length chunked stream.
+    //     Header admission has nothing to judge (an absent/irregular content-length
+    //     is Node's framing decision, never this guard's), so here the rejection is
+    //     the service's actual-byte counter, and it must leave no final file and no
+    //     temp file. That counter aborts the request socket the instant the cap is
+    //     passed, so over a real connection the client sees the connection closed
+    //     with no HTTP reply — the pre-existing FilesService behavior, unchanged
+    //     here — while (a) proves a body that fits still gets its full response.
+    const cap = ctx.env.PANEL_UPLOAD_MAX_BYTES;
+    const origin = await listenLoopback(ctx.app);
+    const csrf = rawCsrf();
+    const target = new URL(origin);
+    const head =
+      `PUT ${u('files', '?path=chunked.bin')} HTTP/1.1\r\n` +
+      `Host: ${target.host}\r\n` +
+      `Cookie: ${SESSION_COOKIE}=${account.cookie}; ${CSRF_COOKIE}=${csrf}\r\n` +
+      `${CSRF_HEADER}: ${csrf}\r\n` +
+      `Content-Type: application/octet-stream\r\n` +
+      `Transfer-Encoding: chunked\r\n\r\n`;
+    const ex = await exchange(origin, head, {
+      closeWaitMs: 0,
+      send: (socket) => {
+        const piece = Buffer.alloc(64 * 1024, 0x64);
+        let sent = 0;
+        while (sent <= cap) {
+          const size = Math.min(piece.length, cap + 1 - sent);
+          socket.write(`${size.toString(16)}\r\n`);
+          socket.write(piece.subarray(0, size));
+          socket.write('\r\n');
+          sent += size;
+        }
+        socket.write('0\r\n\r\n');
+      },
+    });
+    expect(ex.status, `no HTTP reply survives the counter's abort: ${ex.raw}`).toBe(0);
+    expect(ex.responses, 'not one status line was delivered').toBe(0);
+    expect(ex.raw, 'not one response byte was delivered').toBe('');
+    expect(ex.closed, 'the server closed the connection mid-body').toBe(true);
+    expect(ex.receivedMs, 'no complete response was ever received').toBeNull();
+    expect(existsSync(join(ws, 'chunked.bin'))).toBe(false);
+    expect(readdirSync(ws).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+    const metas = await auditMeta('file.uploaded');
+    expect(metas, 'only the exact-cap upload is a file.uploaded row').toHaveLength(1);
+    expect(metas[0]).toMatchObject({ projectUuid: project.uuid, path: 'at-cap.bin', bytes: cap });
+  });
+
+  it('zero bytes is a body, not an oversize: Content-Length 0 creates the file, a small upload follows', async () => {
+    const origin = await listenLoopback(ctx.app);
+    const zero = await exchange(origin, uploadHead(u('files', '?path=zero.bin'), origin, '0', 'full'), { closeWaitMs: 0 });
+    expect(zero.status, zero.raw).toBe(201);
+    expect(JSON.parse(zero.body)).toEqual({ etag: sha(Buffer.alloc(0)), bytes: 0 });
+    expect(zero.receivedMs).not.toBeNull();
+    expect(zero.receivedMs as number).toBeLessThan(3000);
+    const abs = join(ws, 'zero.bin');
+    expect(existsSync(abs)).toBe(true);
+    expect(statSync(abs).size).toBe(0);
+    const payload = Buffer.from('small payload');
+    const small = await ctx.inject({ method: 'PUT', url: u('files', '?path=small.bin'), cookies: cookieOf(cookie()), headers: OCTET, payload });
+    expect(small.statusCode, small.body).toBe(201);
+    expect(small.json()).toEqual({ etag: sha(payload), bytes: payload.length });
+    expect(readFileSync(join(ws, 'small.bin')).equals(payload)).toBe(true);
+    expect(readdirSync(ws).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+  });
+
   // ── download names ──────────────────────────────────────────────────────────
   it('a Persian filename round-trips byte-identically through filename*', async () => {
     const name = 'سلام.txt';
@@ -631,5 +930,55 @@ describe('Content-Disposition construction (pure)', () => {
   it('the whole header is the two spellings joined', () => {
     expect(contentDisposition('hello.txt')).toBe(`attachment; filename="hello.txt"; filename*=UTF-8''hello.txt`);
     expect(contentDisposition('a\r\nb.txt')).toBe(`attachment; filename="a__b.txt"; filename*=UTF-8''a%0D%0Ab.txt`);
+  });
+});
+
+/**
+ * The admission comparison itself, where "compare robustly without Number rounding or
+ * overflow on very large decimal values" is shown rather than argued: every case
+ * `Number()` gets wrong (or could) is a case these assertions pin to digits.
+ */
+describe('declaredLengthExceeds (pure): digits, never Number()', () => {
+  const cap = 104857600; // env.ts's clamp makes this the shape of any real cap
+
+  it('admits at or under the cap and refuses one byte over, however the digits are spelled', () => {
+    expect(declaredLengthExceeds(String(cap), cap)).toBe(false);
+    expect(declaredLengthExceeds(String(cap - 1), cap)).toBe(false);
+    expect(declaredLengthExceeds('1', cap)).toBe(false);
+    expect(declaredLengthExceeds(undefined, cap)).toBe(false); // absent: chunked or empty body
+    expect(declaredLengthExceeds('0', cap)).toBe(false);
+    expect(declaredLengthExceeds('000', cap)).toBe(false);
+    expect(declaredLengthExceeds('0104857600', cap)).toBe(false); // leading zero, exactly cap
+    expect(declaredLengthExceeds(String(cap + 1), cap)).toBe(true);
+    expect(declaredLengthExceeds('104857601', cap)).toBe(true);
+    expect(declaredLengthExceeds('000000104857601', cap)).toBe(true); // longer, still one byte over
+    expect(declaredLengthExceeds('0104857601', cap)).toBe(true);
+    expect(declaredLengthExceeds(String(cap * 10), cap)).toBe(true);
+  });
+
+  it('is exact above Number.MAX_SAFE_INTEGER, where Number() is somebody’s rounding', () => {
+    // 2^53 + 1: Number() rounds it *down* to 2^53 — the direction that could only ever
+    // help a dishonest length look smaller than it is. The digit comparison never asks.
+    const justPastSafe = '9007199254740993';
+    expect(Number(justPastSafe)).toBe(9007199254740992);
+    expect(declaredLengthExceeds(justPastSafe, cap)).toBe(true);
+    expect(declaredLengthExceeds('9007199254740992', cap)).toBe(true); // exactly 2^53
+    expect(declaredLengthExceeds('18446744073709551615', cap)).toBe(true); // u64 max: Number() rounds up
+    expect(declaredLengthExceeds('1' + '0'.repeat(30), cap)).toBe(true); // 10^30
+    expect(declaredLengthExceeds('9'.repeat(400), cap)).toBe(true); // no overflow, no throw, no NaN
+    expect(declaredLengthExceeds('1'.repeat(17), cap)).toBe(true);
+  });
+
+  it('does not judge what Node already judged: anything that is not one decimal field falls through', () => {
+    expect(declaredLengthExceeds(['104857601', '104857601'] as string[], cap)).toBe(false);
+    expect(declaredLengthExceeds('104857601 ', cap)).toBe(false);
+    expect(declaredLengthExceeds('104857601.5', cap)).toBe(false);
+    expect(declaredLengthExceeds('+104857601', cap)).toBe(false);
+    expect(declaredLengthExceeds('-1', cap)).toBe(false);
+    expect(declaredLengthExceeds('1e9', cap)).toBe(false);
+    expect(declaredLengthExceeds('104857601MB', cap)).toBe(false);
+    expect(declaredLengthExceeds('', cap)).toBe(false);
+    // Falling through is not "allowed": such a request still reaches the service's
+    // actual-byte counter, which is the gate that never trusts a header at all.
   });
 });

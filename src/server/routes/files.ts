@@ -232,6 +232,35 @@ export function contentDisposition(name: string): string {
   return `attachment; filename="${asciiFilename(name)}"; filename*=UTF-8''${rfc5987(name)}`;
 }
 
+/**
+ * Is this declared `Content-Length` over the upload cap — judged as *digits*, never as a Number.
+ *
+ * `Number('18446744073709551615')` is `18446744073709551616`: above `Number.MAX_SAFE_INTEGER`
+ * every value is somebody's rounding, and a rounding is exactly what this check exists to
+ * avoid — it is refusing a length the service would otherwise have to read to discover. So it
+ * compares the way a child would: strip leading zeros, then digit count, then the digits
+ * themselves (equal-length digit strings order identically as strings). `'010'` and `'10'` are
+ * one length; `cap` and `cap + 1` differ at the last character, not at the last bit.
+ *
+ * Two fall-throughs, both deliberate. **Absent** (`undefined` — no declared length, so an
+ * empty or `Transfer-Encoding: chunked` body) is not oversize: there is no promise to break,
+ * and the service's actual-byte counter is what answers that stream. **Anything that is not
+ * one decimal field** — an array, a sign, an exponent — is not judged here either: Node is the
+ * authoritative HTTP framing parser, it has already refused every malformed or duplicated
+ * `Content-Length` with a 400 before a handler could see it, and building a second opinion
+ * that could disagree with Node's is the smuggling-shaped mistake this deliberately does not
+ * make. Whatever slips through both gates is still counted byte by byte in `FilesService.upload`.
+ *
+ * `cap` is `PANEL_UPLOAD_MAX_BYTES`, which `env.ts` clamps to [1 MiB, 2 GiB]: a safe integer
+ * whose decimal form is plain digits, so `String(cap)` cannot be scientific notation.
+ */
+export function declaredLengthExceeds(value: string | string[] | undefined, cap: number): boolean {
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) return false;
+  const declared = value.replace(/^0+(?=\d)/, ''); // '00042' -> '42'; '0' stays '0'
+  const limit = String(cap);
+  return declared.length === limit.length ? declared > limit : declared.length > limit.length;
+}
+
 export default async function fileRoutes(app: FastifyInstance, opts: FilesRoutesOptions): Promise<void> {
   const { files, uploadMaxBytes } = opts;
 
@@ -317,11 +346,28 @@ export default async function fileRoutes(app: FastifyInstance, opts: FilesRoutes
 
   // ── 5 · Upload ─────────────────────────────────────────────────────────────
   //
-  // `bodyLimit` is the route's, not the parser's, because the parser streams and
-  // never measures: the number is declared twice on purpose — Fastify's limit is what
-  // answers a *body* it can see in the wrong place, and the service's `maxBytes` is
-  // what answers a stream that grows past the cap mid-flight. Both are the one
-  // `PANEL_UPLOAD_MAX_BYTES`.
+  // The cap is enforced twice, and neither of those two gates is `bodyLimit`.
+  // `bodyLimit: uploadMaxBytes` bounds only the parsers that *buffer*: Fastify's
+  // `rawBody()` compares `Content-Length` and then every counted byte against the
+  // limit before it hands a body over, so a JSON body landing on this route still
+  // earns Fastify's 413 — which is all the route's `bodyLimit` ever does here. It
+  // does **not** independently enforce this streaming parser: `application/octet-stream`
+  // is a stream parser, and Fastify invokes those as `parser.fn(req, payload, done)`
+  // with no limit check at all, payload untouched. Declaring `bodyLimit` on this route
+  // therefore does not, by itself, refuse an oversized upload: before this commit the
+  // earliest 413 this route could give was after the last body byte had been read.
+  //
+  // The two real gates, both the one `PANEL_UPLOAD_MAX_BYTES`:
+  //
+  //  · **Declared-length admission**, in the route below, after session/CSRF/limiter
+  //    admission and before `targetExists`, `FilesService.upload` or any temp file: a
+  //    truthful `Content-Length` over the cap is a 413 `too_large` with not one body
+  //    byte read, written or staged. Node has already validated that header as the
+  //    HTTP framing parser; this is an admission decision on what Node accepted.
+  //  · **The service's actual-byte counter**, which counts bytes as they arrive while
+  //    it stages them and is therefore the only gate for what a header cannot promise:
+  //    an absent length, a `Transfer-Encoding: chunked` stream, and a client that lies
+  //    about its own size. It stays mandatory — the admission above never replaces it.
   app.put(
     '/api/projects/:uuid/files',
     { preHandler: requireFullSession, bodyLimit: uploadMaxBytes },
@@ -331,6 +377,20 @@ export default async function fileRoutes(app: FastifyInstance, opts: FilesRoutes
         const path = pathOf(req, false);
         const source = streamBody(req);
         const overwrite = overwriteOf(req);
+        // ── Declared-length admission: before any target lookup, temp file or body byte ──
+        //
+        // Everything the upload would *touch* happens after this line, so an over-cap
+        // declaration costs no `files.list`, no `.tmp` on disk and no read of the bytes
+        // it just refused. `Connection: close` is the other half of refusing a body:
+        // these bytes will never be consumed here, and a recycled connection would parse
+        // them as the next keep-alive request — the same reason Fastify's own
+        // content-type-parser error path sets it. Node flushes this 413 in full and only
+        // then closes the socket, so the response is delivered and the unread body is
+        // neither drained nor replayed. It is set on this reply only, never elsewhere.
+        if (declaredLengthExceeds(req.headers['content-length'], uploadMaxBytes)) {
+          reply.header('Connection', 'close');
+          throw new FileError('too_large'); // → `failed` → 413 `too_large`, the existing table
+        }
         // Asked, not guessed: 201 is a creation and 200 is a replacement, and the
         // only way to know which happened is whether a target was already there. The
         // question goes back through the service — `list` on the target answers
