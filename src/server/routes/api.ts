@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { attachSession } from '../plugins/auth.js';
 import { requireCsrfToken } from '../plugins/csrf.js';
 import type { RateLimiter } from '../plugins/rate-limit.js';
@@ -28,6 +28,13 @@ import uploadRoutes from './uploads.js';
  * and nothing else: the shell HTML and `bootstrap.js` have no session to resolve
  * and no body to reject, and running the hooks for them would only add a database
  * read to every asset fetch.
+ *
+ * It is also the **correct ancestor for the shared rejected-connection guard**
+ * (M2.3 P6b2g). A body refused on one route marks its connection so no later
+ * request on that same connection is executed; because every API mutation — in
+ * every plugin, not just uploads — is a descendant of this scope, one guard
+ * hook here covers them all, while a guard installed inside the uploads plugin
+ * alone would leave a pipelined `/api/projects` mutation unguarded.
  */
 export default async function apiRoutes(
   app: FastifyInstance,
@@ -46,6 +53,24 @@ export default async function apiRoutes(
   },
 ): Promise<void> {
   const { runtime, limiter } = opts;
+
+  // ── The shared rejected-connection guard ──────────────────────────────────
+  //
+  // A body that is refused before it is consumed (an oversized chunk, an early
+  // 413) leaves unread bytes on the socket. `Connection: close` alone cannot
+  // stop a *pipelined* follow-up request that already arrived in the same
+  // segment from being emitted — it only stops its response from being written.
+  // So the connection is marked here, in the same synchronous step that refuses
+  // the body, and this hook — registered first, before the session, limiter or
+  // CSRF hooks — hijacks any request that arrives on a marked connection:
+  // `reply.hijack()` ends the hook chain before any handler (and before any
+  // rate-limit token is spent) runs, so unread bytes can never become a
+  // mutation. One WeakSet, one hook, at the ancestor every API route inherits.
+  const refusedConnections = new WeakSet<object>();
+
+  app.addHook('onRequest', async (req: FastifyRequest, reply: FastifyReply) => {
+    if (refusedConnections.has(req.raw.socket)) reply.hijack();
+  });
 
   // Order matters, and each step earns its place before the next one's cost:
   //
@@ -105,5 +130,6 @@ export default async function apiRoutes(
   await app.register(uploadRoutes, {
     uploads: opts.uploads,
     uploadMaxBytes: opts.uploadMaxBytes,
+    refusedConnections,
   });
 }

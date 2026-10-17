@@ -16,10 +16,11 @@
  */
 import { STATUS_CODES } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import type { Response as InjectResponse } from 'light-my-request';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { getDb } from '../../src/server/db.js';
 import { ERROR_CODES, type ProjectDto } from '../../src/shared/types.js';
 import {
   SESSION_COOKIE,
@@ -375,4 +376,125 @@ it('an upload whose staging file became a hardlink to an outside file cannot wri
     if (existsSync(stage)) unlinkSync(stage);
     rmSync(watched, { force: true });
   }
+}, 30_000);
+
+// ── upload durability/identity coverage (M2.3-P6b2g) ─────────────────────────
+//
+// Finding 5's wire-level residue: a replay must be authorized by the *identity*
+// of the opened descriptor, never by digest equality alone, and a finalize
+// whose outcome cannot be proved must stay quarantined with its evidence
+// instead of being adopted — even when the destination carries the very bytes
+// the intent promised.
+
+/** A fresh chunked-upload job, plus the advertised chunk ceiling, on a reset workspace. */
+async function openJob(
+  path: string,
+  sizeOf: (chunkBytes: number) => number,
+): Promise<{ uploadId: string; chunkBytes: number }> {
+  const probeRes = await call('POST', u('uploads'), {
+    payload: { path: 'probe.bin', bytes: 0, requestId: randomBytes(16).toString('base64url') },
+  });
+  expect(probeRes.statusCode, probeRes.body).toBe(201);
+  const probed = probeRes.json() as { uploadId: string; chunkBytes: number };
+  await call('POST', u(`uploads/${probed.uploadId}/abort`));
+  const opened = await call('POST', u('uploads'), {
+    payload: { path, bytes: sizeOf(probed.chunkBytes), requestId: randomBytes(16).toString('base64url') },
+  });
+  expect(opened.statusCode, opened.body).toBe(201);
+  return { ...(opened.json() as { uploadId: string }), chunkBytes: probed.chunkBytes };
+}
+
+it('a replay against a foreign equal-content stage is refused: the fd identity, not the digest, is the proof', async () => {
+  reset();
+  const { uploadId, chunkBytes } = await openJob('stage-replay.bin', (ceiling) => ceiling);
+  const stage = join(ctx.dataDir, 'projects', project.uuid, 'uploads', `${uploadId}.part`);
+  expect(existsSync(stage), 'the staging file was not created').toBe(true);
+  const body = Buffer.alloc(chunkBytes, 0x53);
+  const digest = createHash('sha256').update(body).digest('hex');
+  const first = await call('PUT', `${u('uploads')}/${uploadId}/chunk?offset=0`, {
+    payload: body,
+    headers: { ...OCTET, 'x-upload-sha256': digest },
+  });
+  expect(first.statusCode, first.body).toBe(200);
+  const ownedIno = statSync(stage).ino;
+
+  // Replace the stage path with a FOREIGN file of identical bytes: same size,
+  // same digest, different inode — the one thing a hash can never tell apart.
+  // The replacement is written under its own name while the original is still
+  // alive, then renamed over, so its inode provably differs (a filesystem is
+  // free to hand back the just-freed number to a sequential create).
+  const replacement = `${stage}.foreign`;
+  writeFileSync(replacement, body);
+  renameSync(replacement, stage);
+  const foreign = readFileSync(stage);
+  expect(statSync(stage).ino === ownedIno, 'the replacement was not a different inode').toBe(false);
+  try {
+    // The byte-identical resend: without the fd identity check this would
+    // re-hash the on-disk region to the recorded digest and answer 200. It is
+    // refused — identity is not content.
+    const replay = await call('PUT', `${u('uploads')}/${uploadId}/chunk?offset=0`, {
+      payload: body,
+      headers: { ...OCTET, 'x-upload-sha256': digest },
+    });
+    expectError(replay, 409, 'conflict');
+    expect(readFileSync(stage).equals(foreign), 'the foreign stage was modified').toBe(true);
+    expect(existsSync(join(ws, 'stage-replay.bin')), 'nothing was promoted through a foreign stage').toBe(false);
+    const view = (await call('GET', u(`uploads/${uploadId}`))).json() as { received: number };
+    expect(view.received, 'the refused replay moved the journal').toBe(chunkBytes);
+  } finally {
+    // Foreign or not, this name is not ours to leave behind: retire it here.
+    rmSync(stage, { force: true });
+    rmSync(replacement, { force: true });
+  }
+}, 30_000);
+
+it('a finalize whose destination carries the promised bytes but not our identity is quarantined, never adopted', async () => {
+  reset();
+  const { uploadId, chunkBytes } = await openJob('wrong-identity.bin', (ceiling) => ceiling);
+  const content = Buffer.alloc(chunkBytes, 0x49);
+  const stage = join(ctx.dataDir, 'projects', project.uuid, 'uploads', `${uploadId}.part`);
+  const first = await call('PUT', `${u('uploads')}/${uploadId}/chunk?offset=0`, {
+    payload: content,
+    headers: { ...OCTET, 'x-upload-sha256': createHash('sha256').update(content).digest('hex') },
+  });
+  expect(first.statusCode, first.body).toBe(200);
+
+  // The durable state of a finalize interrupted between the intent and its DB
+  // commit — and then some: the destination exists, carrying exactly the bytes
+  // the intent promised, but it is a file some other actor wrote, not this
+  // journal's linked stage. Equal words at the destination prove nothing about
+  // which file put them there.
+  const intentSha = createHash('sha256').update(content).digest('hex');
+  getDb()
+    .prepare("UPDATE uploads SET state = 'finalizing', expect_bytes = ?, expect_sha256 = ? WHERE id = ?")
+    .run(content.length, intentSha, uploadId);
+  const target = join(ws, 'wrong-identity.bin');
+  writeFileSync(target, content);
+  const targetBytes = readFileSync(target);
+  const targetMtime = statSync(target).mtimeMs;
+
+  // One status poll drives reconciliation, exactly as a client's poll would.
+  const view = await call('GET', u(`uploads/${uploadId}`));
+  expect(view.statusCode, view.body).toBe(200);
+  const state = view.json() as { state: string; recovery?: string };
+  expect(state.state, 'the unprovable outcome was adopted as committed').toBe('finalizing');
+  expect(state.recovery, 'the unprovable outcome was not quarantined').toBe('unknown');
+
+  // From here every advancing route refuses; nothing is deleted or claimed.
+  expectError(await call('POST', u(`uploads/${uploadId}/finalize`)), 409, 'conflict');
+  const appended = await call('PUT', `${u('uploads')}/${uploadId}/chunk?offset=${content.length}`, {
+    payload: Buffer.alloc(1, 0x4a),
+    headers: { ...OCTET, 'x-upload-sha256': createHash('sha256').update(Buffer.alloc(1, 0x4a)).digest('hex') },
+  });
+  expectError(appended, 409, 'conflict');
+  expect(readFileSync(target).equals(targetBytes), 'the foreign destination was adopted or modified').toBe(true);
+  expect(statSync(target).mtimeMs, 'the foreign destination mtime changed').toBe(targetMtime);
+  expect(existsSync(stage), 'the staging evidence was deleted').toBe(true);
+  const audit = await call('GET', ctx.url('/api/audit?limit=50'));
+  const uploaded = (audit.json() as { entries: { event: string; meta: Record<string, unknown> }[] }).entries
+    .filter((e) => e.event === 'file.uploaded' && e.meta.path === 'wrong-identity.bin');
+  expect(uploaded.length, 'a commit was audited for an unproven destination').toBe(0);
+
+  rmSync(target, { force: true });
+  rmSync(stage, { force: true });
 }, 30_000);

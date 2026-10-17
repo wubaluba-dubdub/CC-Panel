@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { type Stats, constants, lstatSync, readdirSync } from 'node:fs';
+import { type Stats, constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, unlink, type FileHandle } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import type { Database } from 'better-sqlite3';
 import { getDb } from '../db.js';
 import { type Clock, isoFrom, systemClock } from '../utils/clock.js';
@@ -9,7 +9,7 @@ import { PathEscape } from '../utils/contain-path.js';
 import { AuditEvent, AuditService } from './audit.service.js';
 import { FileError, fsyncDir, type FilesService } from './files.service.js';
 import { ProjectsRepository } from './projects.service.js';
-import { ProjectStoreService } from './project-store.service.js';
+import { ProjectStoreService, type ProjectStagingInventory } from './project-store.service.js';
 
 /**
  * The server side of the application-level chunked upload protocol (M2.3 P6b2).
@@ -179,79 +179,131 @@ async function guard<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /**
- * Reads at most `limit + 1` bytes of `source` into one retained buffer.
+ * Streams that already carry the permanent, closure-free error swallow.
  *
- * The retention bound is the point of this function: the source may hand over
- * pieces far larger than the allowance (a 4 MiB TCP read for a 64-byte chunk),
- * and only the permitted prefix plus a single overflow sentinel is ever kept —
- * the rest of the body is left where it belongs, unread. On overflow the source
- * is *paused*, never destroyed: the bytes still in flight belong to the
- * connection, and destroying the socket from inside a body read is how a
- * refusal becomes an unclean disconnect. A source that errors or closes
+ * A stream that emits `error` with no listener takes the process down, and a
+ * request body can still be destroyed by its connection long after this reader
+ * settled — so *something* has to stay attached. What must not stay attached is
+ * a listener that closes over the reader's owned buffer, its resolver or its
+ * handlers, because that keeps the whole read alive for the stream's lifetime.
+ * The swallow below closes over nothing at all, and this set makes sure a
+ * stream carries exactly one of them however many times it is read.
+ */
+const swallowInstalled = new WeakSet<object>();
+
+/** A listener that closes over nothing. Attaching it retains no reader state. */
+const swallowError = (): void => {};
+
+/** What the reader actually retained while it read. TEST SEAM; production passes none. */
+export interface ChunkRetainedProbe {
+  /** Called once, on settle, with exactly the buffers the reader is keeping. */
+  (retained: readonly Buffer[]): void;
+}
+
+/**
+ * Reads at most `limit + 1` bytes of `source` into **one owned, bounded
+ * buffer**.
+ *
+ * ── Retention is the point ────────────────────────────────────────────────────
+ *
+ * The source may hand over pieces far larger than the allowance (a 4 MiB TCP
+ * read for a 64-byte chunk). This reader therefore allocates exactly
+ * `limit + 1` bytes up front and *copies* each piece's permitted prefix into
+ * it: no piece, and no `subarray` view of a piece, is ever retained. The peak
+ * retained memory is `limit + 1` bytes regardless of how large a source piece
+ * is, and the returned `bytes` never aliases the caller's input — mutating the
+ * buffer that was fed in cannot change what was captured.
+ *
+ * One sentinel byte past the allowance is enough to prove the body was longer
+ * than it claimed to fit; the rest of the body is left where it belongs, unread.
+ * On overflow the source is *paused*, never destroyed: the bytes still in flight
+ * belong to the connection, and destroying the socket from inside a body read is
+ * how a refusal becomes an unclean disconnect. A source that errors or closes
  * mid-body rejects, so a truncated body can never be mistaken for a complete
  * short one.
+ *
+ * ── Listener lifetime ─────────────────────────────────────────────────────────
+ *
+ * Every reader-scoped listener (`data`, `end`, `close`, and the rejecting
+ * `error`) is removed on settle, so nothing the reader owned stays reachable
+ * from the stream. The one listener that outlives the read is the closure-free
+ * {@link swallowError}, installed once per stream: it prevents the uncaught
+ * late `error` an early response can produce, without retaining a single byte
+ * of reader state. Repeated reads on one stream therefore add no listeners.
  */
 export function readBoundedChunk(
   source: NodeJS.ReadableStream,
   limit: number,
+  onRetained?: ChunkRetainedProbe | undefined,
 ): Promise<{ bytes: Buffer; over: boolean }> {
   return new Promise<{ bytes: Buffer; over: boolean }>((resolve, reject) => {
-    const parts: Buffer[] = [];
+    // The one and only piece of memory this reader will ever own.
+    const owned = Buffer.allocUnsafe(limit + 1);
     let total = 0;
     let ended = false;
     let settled = false;
+    let onError: ((err: unknown) => void) | null = null;
 
-    // A stream that emits `error` with no listener takes the process down, so
-    // this listener stays attached for the stream's lifetime and ignores
-    // everything after the outcome is settled.
-    const onError = (err: unknown): void => {
-      if (settled) return;
-      settled = true;
-      detach();
-      reject(err);
-    };
     const detach = (): void => {
       source.off('data', onData);
       source.off('end', onEnd);
       source.off('close', onClose);
-      // The error listener is never removed: a stream that emits `error` with
-      // no listener is an uncaught exception, and the body may still be
-      // destroyed by the connection long after this read settled.
+      if (onError !== null) {
+        source.off('error', onError);
+        onError = null;
+      }
     };
+
+    /** One exit: drop every reader-scoped listener, keep the swallow, report. */
+    const settle = (finish: () => void): void => {
+      if (settled) return;
+      settled = true;
+      detach();
+      // Installed before the outcome is handed back, so a body that is still
+      // being destroyed by its connection can never become an uncaught error.
+      if (!swallowInstalled.has(source)) {
+        swallowInstalled.add(source);
+        source.on('error', swallowError);
+      }
+      onRetained?.([owned.subarray(0, Math.max(total, 0))]);
+      finish();
+    };
+
     const onData = (piece: Buffer | string): void => {
       if (settled) return;
-      const buf = Buffer.isBuffer(piece) ? piece : Buffer.from(piece);
+      const buf = Buffer.isBuffer(piece) ? piece : Buffer.from(piece, 'utf8');
       const room = limit + 1 - total;
       if (buf.length >= room) {
-        // One sentinel byte past the allowance is enough to prove the body was
-        // longer than it claimed to fit; the rest is never retained.
-        parts.push(buf.subarray(0, room));
+        // Copy only the permitted prefix plus the one overflow sentinel; the
+        // rest of a giant piece is never touched again, and the piece's own
+        // backing store is never referenced past this call.
+        buf.copy(owned, total, 0, room);
         total += room;
-        settled = true;
-        detach();
-        source.pause();
-        resolve({ bytes: Buffer.concat(parts, total), over: true });
+        settle(() => {
+          source.pause();
+          resolve({ bytes: owned.subarray(0, total), over: true });
+        });
         return;
       }
-      parts.push(buf);
+      buf.copy(owned, total, 0, buf.length);
       total += buf.length;
     };
     const onEnd = (): void => {
       if (settled) return;
       ended = true;
-      settled = true;
-      detach();
-      resolve({ bytes: Buffer.concat(parts, total), over: false });
+      settle(() => resolve({ bytes: owned.subarray(0, total), over: false }));
     };
     const onClose = (): void => {
       if (settled) return;
-      settled = true;
-      detach();
       if (ended) {
-        resolve({ bytes: Buffer.concat(parts, total), over: false });
+        settle(() => resolve({ bytes: owned.subarray(0, total), over: false }));
         return;
       }
-      reject(new Error('body source closed before the chunk ended'));
+      settle(() => reject(new Error('body source closed before the chunk ended')));
+    };
+    onError = (err: unknown): void => {
+      if (settled) return;
+      settle(() => reject(err));
     };
 
     source.on('data', onData);
@@ -274,6 +326,18 @@ async function lstatOrNull(path: string): Promise<Stats | null> {
 }
 
 const sha256Hex = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
+
+/**
+ * A *systemic* database failure, which must never be swallowed as "one bad
+ * row": better-sqlite3 raises these with a `SQLITE_*` code, and they mean the
+ * journal itself is unusable rather than that one upload's evidence is. A
+ * per-row filesystem or job failure carries no such code and is isolated.
+ */
+function isDbError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null || !('code' in err)) return false;
+  const code: unknown = (err as { code: unknown }).code;
+  return typeof code === 'string' && code.startsWith('SQLITE_');
+}
 
 /** A strong validator in exactly the shape `FilesService` produces. */
 const etagOf = (hex: string): string => `"sha256-${hex}"`;
@@ -362,6 +426,31 @@ export interface UploadsServiceOptions {
   readonly failAfterChunkFsync?: boolean | undefined;
   readonly failAfterLink?: boolean | undefined;
   readonly failBeforeStageUnlink?: boolean | undefined;
+  /**
+   * TEST SEAMS — deterministic hold points, so a test can *stop* one operation at
+   * an exact instant and issue competing operations against the real service,
+   * real database and real staging directory while it is held. Each is awaited in
+   * place, which is what makes the window reproducible without a sleep. Production
+   * passes none and no `src/` file reads them.
+   *
+   * - `holdCreateAfterReserve`: after the row is reserved and owned, before the
+   *   stage is allocated — the half-initialised window.
+   * - `holdCreateBeforeReady`: after the stage is durable, just before ownership
+   *   is released and READY becomes answerable.
+   * - `holdFinalizeAfterIntent`: after the durable finalize intent, before the link.
+   * - `holdFinalizeAfterLink`: after the link lands, before the commit result.
+   */
+  readonly holdCreateAfterReserve?: (() => Promise<void>) | undefined;
+  readonly holdCreateBeforeReady?: (() => Promise<void>) | undefined;
+  readonly holdFinalizeAfterIntent?: (() => Promise<void>) | undefined;
+  readonly holdFinalizeAfterLink?: (() => Promise<void>) | undefined;
+  /**
+   * TEST SEAM: makes the *recovery* path's destination-directory `fsync` fail as
+   * if the volume refused it, so a test can prove no audit row and no committed
+   * result is written when durability cannot be established. Production passes
+   * none and no `src/` file reads it.
+   */
+  readonly failRecoveryDestDirFsync?: boolean | undefined;
 }
 
 export interface CreateResult {
@@ -414,7 +503,12 @@ export class UploadsService {
   readonly #failAfterChunkFsync: boolean;
   readonly #failAfterLink: boolean;
   readonly #failBeforeStageUnlink: boolean;
-  /** Upload ids with an append/finalize/abort running right now. */
+  readonly #holdCreateAfterReserve: (() => Promise<void>) | undefined;
+  readonly #holdCreateBeforeReady: (() => Promise<void>) | undefined;
+  readonly #holdFinalizeAfterIntent: (() => Promise<void>) | undefined;
+  readonly #holdFinalizeAfterLink: (() => Promise<void>) | undefined;
+  readonly #failRecoveryDestDirFsync: boolean;
+  /** Upload ids with an append/finalize/abort/create-stage running right now. */
   readonly #busy = new Set<string>();
   /**
    * Idempotency keys with a create currently in flight. Two identical creates
@@ -422,6 +516,11 @@ export class UploadsService {
    * yet) and the loser would fail on the UNIQUE constraint as an `io_failed`.
    * Keyed admission refuses the loser with a bounded, retryable `conflict`
    * instead, and the retry after either outcome converges on the same job.
+   *
+   * **Acquired before the replay lookup**, so a retry that arrives while the
+   * first create is still reserving a row or still allocating/fsyncing its
+   * stage cannot take the replay branch and mutate a half-initialised job. It
+   * is answered `conflict` — bounded and retryable — and its retry converges.
    */
   readonly #creating = new Set<string>();
   /** One sweep at a time: overlapping passes would double-count their work. */
@@ -442,6 +541,11 @@ export class UploadsService {
     this.#failAfterChunkFsync = opts.failAfterChunkFsync ?? false;
     this.#failAfterLink = opts.failAfterLink ?? false;
     this.#failBeforeStageUnlink = opts.failBeforeStageUnlink ?? false;
+    this.#holdCreateAfterReserve = opts.holdCreateAfterReserve;
+    this.#holdCreateBeforeReady = opts.holdCreateBeforeReady;
+    this.#holdFinalizeAfterIntent = opts.holdFinalizeAfterIntent;
+    this.#holdFinalizeAfterLink = opts.holdFinalizeAfterLink;
+    this.#failRecoveryDestDirFsync = opts.failRecoveryDestDirFsync ?? false;
   }
 
   /** Uploads this process is mid-operation on. Cleared on close; state is not. */
@@ -451,11 +555,19 @@ export class UploadsService {
 
   // ── Per-upload single flight ────────────────────────────────────────────────
   //
-  // One append/finalize/abort at a time **per upload**, so a second concurrent
-  // caller is refused rather than queued: an interleaving of two disk writes on
-  // one staging file is the failure this exists to make impossible, and a
-  // bounded 409 is a better answer than an unbounded queue. Different uploads
-  // are not serialised against each other — they share no file and no row.
+  // One append/finalize/abort/create-stage at a time **per upload**, so a second
+  // concurrent caller is refused rather than queued: an interleaving of two disk
+  // writes on one staging file is the failure this exists to make impossible,
+  // and a bounded 409 is a better answer than an unbounded queue. Different
+  // uploads are not serialised against each other — they share no file and no
+  // row.
+  //
+  // This one guard is the *only* mutual exclusion the module has. Every state
+  // mutation — expiry, reconciliation, cleanup, quarantine, commit — happens
+  // under it and re-reads the persisted row *inside* it, so no two of them can
+  // interleave. `#locked` is non-reentrant by design; the private `#…Locked`
+  // implementations below are what a caller already holding the guard uses, and
+  // no public method ever nests one `#locked` inside another.
   async #locked<T>(uploadId: string, fn: () => Promise<T>): Promise<T> {
     if (this.#busy.has(uploadId)) {
       throw new UploadError('conflict');
@@ -466,6 +578,28 @@ export class UploadsService {
     } finally {
       this.#busy.delete(uploadId);
     }
+  }
+
+  /**
+   * Takes the guard for an id this caller has just reserved itself, without the
+   * "already busy" refusal — the caller *is* the operation. Used by create,
+   * which generates the id inside its own reservation transaction and must own
+   * it from the instant the row exists until the stage is durable and READY is
+   * answerable. Synchronous by contract: no `await` may sit between the
+   * reservation and this call, or a `status` could see the row first.
+   */
+  #own(uploadId: string): void {
+    this.#busy.add(uploadId);
+  }
+
+  /** Releases a guard taken by {@link #own}. */
+  #release(uploadId: string): void {
+    this.#busy.delete(uploadId);
+  }
+
+  /** True while this process is mid-operation on the upload. */
+  #isBusy(uploadId: string): boolean {
+    return this.#busy.has(uploadId);
   }
 
   /**
@@ -602,29 +736,39 @@ export class UploadsService {
         throw new UploadError('project_not_found');
       }
 
-      // ── Idempotency: same key, same immutable metadata, or it is not a retry ──
-      const replay = this.#byRequest(input.projectUuid, input.sessionId, input.requestId);
-      if (replay !== null) {
-        if (replay.path !== input.path || replay.bytes !== input.bytes) {
-          throw new UploadError('conflict');
-        }
-        // A key whose job has passed its TTL is answered as the retired job it
-        // is, not replayed into life.
-        const aged = await this.#expireIfDue(replay);
-        const reconciled = await this.reconcile(aged);
-        return { view: this.#view(reconciled.row, true, reconciled.etag), created: false };
-      }
-
-      // ── One in-flight create per idempotency key ─────────────────────────────
-      // Two identical creates racing each other both pass the replay lookup
-      // above — neither has inserted its row yet — and the loser would land on
-      // the UNIQUE constraint, which is an `io_failed` the client cannot make
-      // sense of. The loser is refused here, with a bounded, retryable
-      // `conflict`, and its retry converges on the winner's job.
+      // ── Keyed create admission, acquired BEFORE the replay lookup ───────────
+      // The lookup, the reservation, the stage allocation and the READY
+      // publication are one critical section for one idempotency key. Taking
+      // the admission first is what closes the half-initialised window: a retry
+      // that arrives after the first create reserved its row but before that
+      // row has a durable stage is refused `conflict` here, never sent down the
+      // replay branch to mutate — or answer READY from — a job that is still
+      // being set up. The retry after either outcome converges on the same job.
       const flightKey = `${input.projectUuid}\u0000${input.sessionId}\u0000${input.requestId}`;
       if (this.#creating.has(flightKey)) throw new UploadError('conflict');
       this.#creating.add(flightKey);
       try {
+        // ── Idempotency: same key, same immutable metadata, or it is not a retry ──
+        const replay = this.#byRequest(input.projectUuid, input.sessionId, input.requestId);
+        if (replay !== null) {
+          if (replay.path !== input.path || replay.bytes !== input.bytes) {
+            throw new UploadError('conflict');
+          }
+          // Under the SAME per-upload guard every other operation uses, so the
+          // expiry and the reconciliation below cannot interleave with an
+          // append/finalize/abort on this job — and they re-read the persisted
+          // row once inside it rather than trusting the lookup's copy. A busy
+          // job answers a bounded, retryable `conflict` instead.
+          return this.#locked(replay.id, async (): Promise<CreateResult> => {
+            const current = this.#reload(replay.id);
+            // A key whose job has passed its TTL is answered as the retired job
+            // it is, not replayed into life.
+            const aged = await this.#expireIfDue(current);
+            const reconciled = await this.#reconcileLocked(aged);
+            return { view: this.#view(reconciled.row, true, reconciled.etag), created: false };
+          });
+        }
+
         return await this.#openJob(input);
       } finally {
         this.#creating.delete(flightKey);
@@ -660,12 +804,23 @@ export class UploadsService {
     const now = this.#clock.now();
     const row = this.#reserve(input, target.relative, now);
 
+    // ── The job is owned from this instant ────────────────────────────────────
+    // The reservation is synchronous (better-sqlite3) and so is this `#own`, so
+    // no `status`, `append`, `abort`, `finalize` or sweep can observe the row
+    // before this process owns it. Ownership is held until the stage is
+    // allocated, its identity recorded and the directory fsync'd — i.e. until
+    // the job is genuinely READY — so nothing can be run against a half-made
+    // job, and nothing infers readiness from the row merely existing.
+    this.#own(row.id);
+    await this.#holdCreateAfterReserve?.();
+
     // The stage is allocated *after* the row commits, deliberately: a crash
     // between the two leaves a row with no bytes, which the sweep expires, and
     // never bytes with no row, which nothing could ever account for.
     let fh: FileHandle | null = null;
     let created = false;
     let stage = '';
+    let identity: { dev: number; ino: number } | null = null;
     try {
       stage = await this.#stagePath(row);
       fh = await open(
@@ -676,6 +831,7 @@ export class UploadsService {
       created = true;
       const st = await fh.stat();
       if (!st.isFile() || st.nlink !== 1) throw new UploadError('io_failed');
+      identity = { dev: st.dev, ino: st.ino };
       this.#db
         .prepare('UPDATE uploads SET stage_dev = ?, stage_ino = ?, updated_at = ? WHERE id = ?')
         .run(st.dev, st.ino, isoFrom(now), row.id);
@@ -683,17 +839,49 @@ export class UploadsService {
       // 201 and loses its stage in a power cut would be a promise the disk
       // cannot keep.
       await fsyncDir(stageDir);
+      await this.#holdCreateBeforeReady?.();
     } catch (err) {
       await closeQuietly(fh);
-      // Only a stage this call actually created is this call's to unlink: an
-      // `open` that never succeeded has no name of ours to remove.
-      if (created) await unlink(stage).catch(() => undefined);
-      this.#db.prepare('DELETE FROM uploads WHERE id = ?').run(row.id);
+      fh = null;
+      // ── Owned-identity cleanup ──────────────────────────────────────────────
+      // Only a stage this call actually created — and whose identity it
+      // captured from its own descriptor — is this call's to unlink. The row is
+      // dropped only when the bytes are provably gone (never created, or
+      // unlinked *and* the directory fsync'd). If the unlink fails the bytes
+      // are really still on the volume, so the row and its retained-storage
+      // marker stay: the charge stays with the evidence, and the job is
+      // **retired** rather than deleted so a retry of this key can never be
+      // answered as a live, ready job.
+      let provablyGone = !created;
+      if (created) {
+        try {
+          await unlink(stage);
+          await fsyncDir(stageDir);
+          provablyGone = true;
+        } catch {
+          provablyGone = false;
+        }
+      }
+      if (provablyGone) {
+        this.#db.prepare('DELETE FROM uploads WHERE id = ?').run(row.id);
+      } else {
+        // The marker may not have been persisted before the failure; record the
+        // identity this call owns now, so the retained bytes are charged and
+        // reclaimable instead of invisible.
+        if (identity !== null) {
+          this.#db
+            .prepare('UPDATE uploads SET stage_dev = ?, stage_ino = ?, updated_at = ? WHERE id = ?')
+            .run(identity.dev, identity.ino, isoFrom(this.#clock.now()), row.id);
+        }
+        this.#setState(this.#reload(row.id), 'aborted', isoFrom(this.#clock.now()));
+      }
       throw err;
+    } finally {
+      this.#release(row.id);
     }
     await closeQuietly(fh);
 
-    return { view: this.#view(row, true, null), created: true };
+    return { view: this.#view(this.#reload(row.id), true, null), created: true };
   }
 
   /**
@@ -735,13 +923,20 @@ export class UploadsService {
     return this.#db.transaction((): UploadRow => {
       const p = project.get(input.projectUuid) as { c: number; b: number };
       const g = global.get() as { c: number; b: number };
-      const orphans = this.#orphanStages(input.projectUuid);
-      if (p.c + orphans.count >= MAX_OPEN_PER_PROJECT) throw new UploadError('conflict');
-      if (g.c + orphans.count >= MAX_OPEN_GLOBAL) throw new UploadError('conflict');
-      if (p.b + orphans.bytes + input.bytes > RESERVED_BYTES_PER_PROJECT * this.#maxBytes) {
+      // Fail-closed global orphan accounting: an unreadable or unmeasurable
+      // staging directory anywhere on the volume throws here (inside the
+      // transaction, before the insert), refusing admission rather than
+      // pretending the space is free. Orphans in *any* project are charged to
+      // the global budget; only this project's own orphans are charged to its
+      // per-project budget.
+      const orphans = this.#orphanInventory();
+      const local = orphans.perProject.get(input.projectUuid) ?? { count: 0, bytes: 0 };
+      if (p.c + local.count >= MAX_OPEN_PER_PROJECT) throw new UploadError('conflict');
+      if (g.c + orphans.global.count >= MAX_OPEN_GLOBAL) throw new UploadError('conflict');
+      if (p.b + local.bytes + input.bytes > RESERVED_BYTES_PER_PROJECT * this.#maxBytes) {
         throw new UploadError('conflict');
       }
-      if (g.b + orphans.bytes + input.bytes > RESERVED_BYTES_GLOBAL * this.#maxBytes) {
+      if (g.b + orphans.global.bytes + input.bytes > RESERVED_BYTES_GLOBAL * this.#maxBytes) {
         throw new UploadError('conflict');
       }
       try {
@@ -775,43 +970,71 @@ export class UploadsService {
   }
 
   /**
-   * `.part` files in this project's staging directory that no journal row
-   * accounts for, counted synchronously because {@link #reserve} must see them
-   * inside its own transaction. Synchronous because better-sqlite3 is: an
-   * `await` between reading the budget and writing the row is exactly the gap
-   * the transaction exists to close.
+   * Orphan staging bytes across **every** project root, computed synchronously
+   * because {@link #reserve} must see them inside its own transaction.
+   *
+   * ── Why global ──────────────────────────────────────────────────────────────
+   * The previous shape counted only the *creating* project's `.part` files, so
+   * an orphan in project A vanished from the global budget the instant a job in
+   * project B asked for admission. A volume's bytes do not care which project
+   * directory they sit in, so the global ceiling is judged against every
+   * project's orphans at once, while the per-project ceiling still sees only
+   * its own.
+   *
+   * ── Fail-closed, not fail-open ──────────────────────────────────────────────
+   * {@link ProjectStoreService.uploadStagingInventory} distinguishes a provable
+   * zero (an absent staging directory) from an uncertain one (an unreadable or
+   * non-directory staging root, an unstatable entry, an unexpected non-regular
+   * name). An uncertain inventory **throws**, and the throw happens inside the
+   * reservation transaction before any insert, so admission is refused rather
+   * than silently granted against storage this process cannot measure. No
+   * entry is ever followed, recursed into, or deleted.
+   *
+   * An entry is an *orphan* when no journal row claims it — a `.part` whose
+   * id has no row, or any unexpected regular file that is nonetheless holding
+   * bytes in the trusted staging area. Both are charged by their real `lstat`
+   * size; only a well-formed `.part` id also consumes one count slot, because
+   * an unnamed stray file is storage to account for, not a job to admit.
    */
-  #orphanStages(projectUuid: string): { count: number; bytes: number } {
-    let dir: string;
-    try {
-      dir = this.#store.uploadStageDir(projectUuid);
-    } catch {
-      return { count: 0, bytes: 0 };
-    }
-    let names: string[];
-    try {
-      names = readdirSync(dir);
-    } catch {
-      return { count: 0, bytes: 0 };
-    }
-    let count = 0;
-    let bytes = 0;
-    for (const name of names) {
-      if (!name.endsWith('.part')) continue;
-      const uploadId = name.slice(0, -'.part'.length);
-      if (!UploadsService.isValidId(uploadId)) continue;
-      const row = this.#db.prepare('SELECT 1 FROM uploads WHERE id = ?').get(uploadId);
-      if (row !== undefined) continue;
-      try {
-        const st = lstatSync(join(dir, name));
-        if (!st.isFile()) continue;
-        bytes += st.size;
-      } catch {
-        continue;
+  #orphanInventory(): {
+    global: { count: number; bytes: number };
+    perProject: Map<string, { count: number; bytes: number }>;
+  } {
+    const inventory: ProjectStagingInventory[] = this.#store.uploadStagingInventory();
+    const rowOf = this.#db.prepare('SELECT state, stage_ino, bytes FROM uploads WHERE id = ?');
+    const perProject = new Map<string, { count: number; bytes: number }>();
+    const global = { count: 0, bytes: 0 };
+    for (const project of inventory) {
+      const charge = { count: 0, bytes: 0 };
+      for (const entry of project.entries) {
+        if (entry.uploadId === null) {
+          // An unexpected regular file: nothing in the journal can account for
+          // it, so its real bytes are always charged (but no job count slot).
+          charge.bytes += entry.bytes;
+          continue;
+        }
+        const row = rowOf.get(entry.uploadId) as
+          | { state: UploadState; stage_ino: number | null; bytes: number }
+          | undefined;
+        if (row === undefined) {
+          // A true orphan `.part`: charged by real size, one count slot.
+          charge.bytes += entry.bytes;
+          charge.count += 1;
+          continue;
+        }
+        // Claimed. A retained (terminal, stage still on disk) row may be holding
+        // more bytes than it declared; charge only that excess, since the
+        // reservation query already charged the declared figure.
+        const retained =
+          (row.state === 'committed' || row.state === 'aborted' || row.state === 'expired') &&
+          row.stage_ino !== null;
+        if (retained && entry.bytes > row.bytes) charge.bytes += entry.bytes - row.bytes;
       }
-      count += 1;
+      perProject.set(project.projectUuid, charge);
+      global.count += charge.count;
+      global.bytes += charge.bytes;
     }
-    return { count, bytes };
+    return { global, perProject };
   }
 
   // ── 3 · status ──────────────────────────────────────────────────────────────
@@ -820,44 +1043,68 @@ export class UploadsService {
     return guard(async () => {
       const row = this.#require(input.projectUuid, input.sessionId, input.uploadId);
       // A status that arrives while this process is mid-operation on the upload
-      // answers from the journal alone: reconciling against a staging file that
-      // an append is writing would be a race dressed up as a read. The one
-      // thing it may still claim is a commit whose cleanup is already proven —
+      // answers from the journal alone and **mutates nothing**: it may not
+      // expire, reclaim, reconcile or advertise a result that cleanup has not
+      // proven, because reconciling against a staging file an append is writing
+      // would be a race dressed up as a read. The busy test and the guard
+      // acquisition below are one synchronous step — no `await` sits between
+      // them — so "idle" cannot become "busy" in the gap. The one thing a busy
+      // snapshot may still claim is a commit whose cleanup is already proven:
       // `stage_ino` cleared means the staging link is gone.
-      if (this.#busy.has(input.uploadId)) {
+      if (this.#isBusy(input.uploadId)) {
         const etag = row.state === 'committed' && row.etag !== null && row.stage_ino === null ? row.etag : null;
         return this.#view(row, false, etag);
       }
-      const aged = await this.#expireIfDue(row);
-      const { row: reconciled, etag } = await this.reconcile(aged);
-      return this.#view(reconciled, false, etag);
+      // Under the SAME per-upload guard every mutation uses, re-reading the
+      // persisted row once inside it — that is what makes this mutual exclusion
+      // rather than a one-off check.
+      return this.#locked(input.uploadId, async (): Promise<UploadView> => {
+        const current = this.#require(input.projectUuid, input.sessionId, input.uploadId);
+        const aged = await this.#expireIfDue(current);
+        const { row: reconciled, etag } = await this.#reconcileLocked(aged);
+        return this.#view(reconciled, false, etag);
+      });
     });
   }
 
   /**
    * The refusal bound for the *next* chunk, judged before any body byte is
    * read: what this upload may still accept, or `null` when the question does
-   * not apply and the ordinary state machine should answer instead — the job
-   * is no longer `open`, the offset is a forward gap (a `conflict`), or the
-   * offset replays an acknowledged chunk (whose exact length the ledger
-   * answers, not a bound).
+   * not apply and the ordinary state machine should answer instead.
    *
-   * Deliberately not session-scoped: the route asks this during its earliest
-   * admission hook, before the session preHandler has run, and the answer is
-   * only ever used to refuse a body early — never to reveal a byte, a path or
-   * a journal value. Ownership is still enforced by `appendChunk` itself,
-   * whose `#require` filters on `(id, project, session)` exactly as before.
+   * ── Ownership is resolved here, not inferred ────────────────────────────────
+   * The lookup is by `(id, project_uuid, session_id)` — the *same* triple
+   * `appendChunk` resolves — so a job belonging to another session, another
+   * project, or that never existed is an ordinary `not_found` here exactly as
+   * it is there. The previous shape selected by `(id, project)` alone and ran
+   * before the session check, which turned a 413-vs-404 difference into an
+   * existence/size oracle any session could probe. Now the route calls this
+   * only *after* `requireFullSession` has admitted a full session, and this
+   * method re-resolves ownership itself: an unauthorized caller learns nothing
+   * it could not learn from an id that never existed.
+   *
+   * `null` means "not a remaining-allowance question" — the job is no longer
+   * `open`, or the offset is a forward gap (`conflict`) or a replay of an
+   * acknowledged chunk (whose exact length the ledger answers, not a bound).
+   * The route treats `null` as "decline to bound" and lets `appendChunk` answer.
    */
   chunkAdmission(input: {
     projectUuid: string;
+    sessionId: number;
     uploadId: string;
     /** `?offset=`, as the route parsed it; `null` when absent or malformed. */
     offset?: number | null;
   }): { allowed: number | null } {
     if (!UploadsService.isValidId(input.uploadId)) throw new UploadError('not_found');
     const row = this.#db
-      .prepare('SELECT state, bytes, received FROM uploads WHERE id = ? AND project_uuid = ?')
-      .get(input.uploadId, input.projectUuid) as { state: UploadState; bytes: number; received: number } | undefined;
+      .prepare(
+        'SELECT state, bytes, received FROM uploads WHERE id = ? AND project_uuid = ? AND session_id = ?',
+      )
+      .get(input.uploadId, input.projectUuid, input.sessionId) as
+      | { state: UploadState; bytes: number; received: number }
+      | undefined;
+    // Unknown id, another project, or another session: one answer. The route
+    // turns this into the ordinary 404 and never reveals the difference.
     if (row === undefined) throw new UploadError('not_found');
     if (row.state !== 'open') return { allowed: null };
     if (input.offset !== null && input.offset !== undefined) {
@@ -887,8 +1134,20 @@ export class UploadsService {
   }
 
   /**
+   * Public entry point: takes the per-upload guard and then does the real work.
+   *
+   * Internal callers that already hold the guard use {@link #reconcileLocked}
+   * directly — the guard is deliberately not reentrant, so a public method must
+   * never be called from inside an operation that already owns the upload.
+   */
+  async reconcile(row: UploadRow): Promise<Reconciled> {
+    return this.#locked(row.id, () => this.#reconcileLocked(this.#reload(row.id)));
+  }
+
+  /**
    * Brings the journal and the disk back into agreement, **before** anything is
-   * claimed from either. Called by status, finalize, abort and the boot sweep.
+   * claimed from either. The caller MUST hold the per-upload guard; every read
+   * below is of the persisted row or of the disk, under it.
    *
    * The proof that a destination belongs to this journal is the device+inode
    * pair recorded at the finalize intent: `link(2)` gives the destination the
@@ -902,13 +1161,17 @@ export class UploadsService {
    * protocol:
    *
    * - **not committed** — no destination exists and the retained staging
-   *   anchor is still the recorded inode. The exclusive link never happened, so
-   *   the upload goes back to `open` and can be finalized again. Safe precisely
-   *   because there is nothing at the destination to protect.
+   *   anchor is still the recorded inode, still private (`nlink === 1`), and
+   *   still holds exactly what the durable intent promised. The exclusive link
+   *   never happened, so the upload goes back to `open` and can be finalized
+   *   again. Anything short of that proof — an extra name, a truncation, a
+   *   tampered byte, a replacement inode — fails closed instead.
    * - **committed** — a destination exists carrying the recorded inode, the
    *   staging anchor is intact, and the destination still holds the exact
-   *   bytes the intent promised. The commit result is written exactly once and
-   *   the owned staging link retired.
+   *   bytes the intent promised, read through a descriptor whose own `fstat`
+   *   was matched against the recorded identity. The destination directory is
+   *   fsync'd again, and only then is the commit result written exactly once
+   *   and the owned staging link retired.
    * - **cleanup pending** — committed, but the staging link is still there, so
    *   the destination has two names and a download would refuse it. The unlink
    *   is retried here; until it succeeds no `etag` is reported.
@@ -924,7 +1187,7 @@ export class UploadsService {
    *   broken staging cannot stop boot recovery of every other project's
    *   interrupted finalize.
    */
-  async reconcile(row: UploadRow): Promise<Reconciled> {
+  async #reconcileLocked(row: UploadRow): Promise<Reconciled> {
     if (row.state === 'committed') return this.#finishCleanup(row);
     if (row.state !== 'finalizing') return { row, etag: null };
     if (row.recovery === 'unknown') return { row, etag: null };
@@ -949,10 +1212,30 @@ export class UploadsService {
     const destStat = await lstatOrNull(target);
 
     if (destStat === null) {
-      if (this.#isTrustedStage(row, stageStat)) {
-        return { row: this.#setState(row, 'open', null), etag: null };
+      // ── Uncommitted recovery: the link never landed ──────────────────────────
+      // Reopening is only safe while the retained staging anchor is still this
+      // journal's own *private* file and still holds exactly what the durable
+      // intent promised. The intent always covers completed bytes, so its size
+      // and digest are re-verified against the bytes actually on disk before the
+      // job is allowed to be finalized again. A missing or truncated stage, an
+      // extra hardlink, a tampered byte or a replacement inode all fail closed
+      // with their evidence intact — never an optimistic reopen.
+      if (stageStat === null || !this.#isTrustedStage(row, stageStat)) {
+        return { row: this.#quarantine(row, 'link_never_landed'), etag: null };
       }
-      return { row: this.#quarantine(row, 'link_never_landed'), etag: null };
+      if (stageStat.nlink !== 1) {
+        return { row: this.#quarantine(row, 'stage_extra_link'), etag: null };
+      }
+      if (row.expect_bytes === null || row.expect_sha256 === null) {
+        return { row: this.#quarantine(row, 'intent_missing'), etag: null };
+      }
+      if (stageStat.size !== row.expect_bytes) {
+        return { row: this.#quarantine(row, 'stage_size_unproven'), etag: null };
+      }
+      if ((await this.#hashRegionOwned(row, stage, 0, row.expect_bytes)) !== row.expect_sha256) {
+        return { row: this.#quarantine(row, 'stage_content_unproven'), etag: null };
+      }
+      return { row: this.#setState(row, 'open', null), etag: null };
     }
 
     // The destination exists. Committing it needs *both* halves of the proof:
@@ -962,7 +1245,7 @@ export class UploadsService {
     // the inode. A missing anchor, a foreign identity, hostile bytes or an
     // extra link is an outcome nobody can prove, and an unprovable outcome
     // stays quarantined with its evidence instead of being adopted.
-    if (!this.#isTrustedStage(row, stageStat)) {
+    if (stageStat === null || !this.#isTrustedStage(row, stageStat)) {
       return { row: this.#quarantine(row, 'stage_anchor_untrusted'), etag: null };
     }
     if (destStat.dev !== row.stage_dev || destStat.ino !== row.stage_ino) {
@@ -970,6 +1253,27 @@ export class UploadsService {
     }
     if (!(await this.#provenDestination(row, target, destStat))) {
       return { row: this.#quarantine(row, 'destination_content_unproven'), etag: null };
+    }
+
+    // ── Durability before the database, once more ─────────────────────────────
+    // `linkExclusive`'s own directory fsync belongs to the process that made the
+    // link and does not cover a crash between the link and that fsync. A
+    // recovery that wrote its commit result before the destination name was
+    // durable would be a promise the volume cannot keep, so the directory is
+    // fsync'd here, *before* the audit row and the committed result, and a
+    // failure leaves the row `finalizing` with its evidence intact for the next
+    // pass rather than claiming a success the disk has not proved.
+    try {
+      if (this.#failRecoveryDestDirFsync) throw new UploadError('io_failed');
+      await fsyncDir(dirname(target));
+    } catch (err) {
+      this.#log({
+        message: 'upload recovery could not make the destination durable',
+        uploadId: row.id,
+        projectUuid: row.project_uuid,
+        errno: errnoOf(err) ?? 'unknown',
+      });
+      return { row: this.#reload(row.id), etag: null };
     }
 
     this.#commitResult(row);
@@ -988,16 +1292,19 @@ export class UploadsService {
    * The destination still holds what the intent promised: a regular file on the
    * recorded inode, exactly `expect_bytes` long, with the stage as its only
    * other name (`nlink === 2` — stage plus destination, nothing else), hashing
-   * to the recorded whole-file digest. Identity was proved by the caller; this
-   * is the content half, read through `O_NOFOLLOW` and bounded by the declared
-   * size the intent already fixed.
+   * to the recorded whole-file digest.
+   *
+   * The bytes are read through a descriptor whose own `fstat` was matched
+   * against the recorded device+inode — {@link #hashRegionOwned} — so the hash
+   * is never produced from a replacement that appeared at the path after this
+   * check. Identity is never inferred from digest equality.
    */
   async #provenDestination(row: UploadRow, target: string, destStat: Stats): Promise<boolean> {
     if (row.expect_bytes === null || row.expect_sha256 === null) return false;
     if (!destStat.isFile()) return false;
     if (destStat.size !== row.expect_bytes) return false;
     if (destStat.nlink !== 2) return false;
-    return (await this.#hashRegion(target, 0, row.expect_bytes)) === row.expect_sha256;
+    return (await this.#hashRegionOwned(row, target, 0, row.expect_bytes)) === row.expect_sha256;
   }
 
   // ── Row helpers ─────────────────────────────────────────────────────────────
@@ -1104,6 +1411,23 @@ export class UploadsService {
     const stage = await this.#stagePath(row);
     const stageStat = await lstatOrNull(stage);
     if (stageStat === null) {
+      // ── Already absent ──────────────────────────────────────────────────────
+      // A prior unlink may have removed the name but crashed before its
+      // directory fsync landed. Clearing the retained marker now would release
+      // the quota charge on a removal the volume may not have made durable, so
+      // the staging directory is fsync'd *first*: only once that succeeds is
+      // the evidence provably gone and the marker cleared.
+      try {
+        await fsyncDir(await this.#stageDir(row.project_uuid));
+      } catch (err) {
+        this.#log({
+          message: 'committed upload staging cleanup could not make the directory durable',
+          uploadId: row.id,
+          projectUuid: row.project_uuid,
+          errno: errnoOf(err) ?? 'unknown',
+        });
+        return { row, etag: null };
+      }
       this.#clearStageMarker(row);
       return { row: this.#reload(row.id), etag: row.etag };
     }
@@ -1171,6 +1495,22 @@ export class UploadsService {
     }
     const st = await lstatOrNull(stage);
     if (st === null) {
+      // Already gone — but a prior unlink that crashed before its directory
+      // fsync would leave the removal non-durable, so the directory is fsync'd
+      // before the retained marker is cleared. A failure here keeps the charge
+      // and the evidence rather than releasing storage the volume may not have
+      // actually freed.
+      try {
+        await fsyncDir(await this.#stageDir(row.project_uuid));
+      } catch (err) {
+        this.#log({
+          message: 'terminal upload staging cleanup could not make the directory durable',
+          uploadId: row.id,
+          projectUuid: row.project_uuid,
+          errno: errnoOf(err) ?? 'unknown',
+        });
+        return false;
+      }
       this.#clearStageMarker(row);
       return true;
     }
@@ -1236,20 +1576,41 @@ export class UploadsService {
   }
 
   /**
-   * Re-hashes the on-disk region `[offset, offset+length)` of the staging file.
-   * A short read — the file no longer holds what the ledger claims — answers
-   * `null`, which every caller treats as a mismatch rather than as success.
+   * Re-hashes the on-disk region `[offset, offset+length)` of `path`, **but only
+   * after the descriptor itself has been proved to be this journal's file**.
+   *
+   * `O_NOFOLLOW` refuses a symlinked final component, and the identity check is
+   * made on the `fstat` of the *opened descriptor* — never on a second `lstat`
+   * of the path, which a concurrent actor could have swapped in between. A path
+   * that now names some other inode answers `null`, so a digest is never
+   * produced from a file the journal does not own, and digest equality alone is
+   * never treated as identity. A short read answers `null` too, so a truncated
+   * region is a mismatch rather than a success.
    */
-  async #hashRegion(stage: string, offset: number, length: number): Promise<string | null> {
+  async #hashRegionOwned(
+    row: UploadRow,
+    path: string,
+    offset: number,
+    length: number,
+  ): Promise<string | null> {
+    if (row.stage_dev === null || row.stage_ino === null) return null;
     let fh: FileHandle;
     try {
-      fh = await open(stage, constants.O_RDONLY | constants.O_NOFOLLOW);
+      fh = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     } catch {
       return null;
     }
     try {
+      let st: Stats;
+      try {
+        st = await fh.stat();
+      } catch {
+        return null;
+      }
+      if (!st.isFile()) return null;
+      if (st.dev !== row.stage_dev || st.ino !== row.stage_ino) return null;
       const hash = createHash('sha256');
-      const buf = Buffer.allocUnsafe(Math.min(VERIFY_BUFFER_BYTES, length));
+      const buf = Buffer.allocUnsafe(Math.min(VERIFY_BUFFER_BYTES, Math.max(length, 1)));
       let pos = offset;
       let left = length;
       while (left > 0) {
@@ -1281,12 +1642,20 @@ export class UploadsService {
       throw new UploadError('conflict');
     }
     const body = await this.#readChunk(input.source, recorded.length);
-    if (body.over || body.bytes.length !== recorded.length) {
+    if (body.over) {
+      // The resend carried more bytes than the recorded chunk it claims to
+      // replay. That is an oversized body — exactly the case the route marks
+      // and closes the connection for — so it is `too_large`, not `conflict`:
+      // an unread overflow body must never be left to become a pipelined
+      // request on the same connection.
+      throw new UploadError('too_large');
+    }
+    if (body.bytes.length !== recorded.length) {
       throw new UploadError('conflict');
     }
     if (sha256Hex(body.bytes) !== recorded.sha256) throw new UploadError('conflict');
     const stage = await this.#stagePath(row);
-    if ((await this.#hashRegion(stage, input.offset, recorded.length)) !== recorded.sha256) {
+    if ((await this.#hashRegionOwned(row, stage, input.offset, recorded.length)) !== recorded.sha256) {
       throw new UploadError('conflict');
     }
     return this.#view(row, false, null);
@@ -1408,10 +1777,18 @@ export class UploadsService {
    * every recorded chunk region against its ledger digest, (b) checks the
    * ledger is contiguous and sums to the declared size, and (c) computes the
    * whole-file sha256. Memory is capped at `VERIFY_BUFFER_BYTES` regardless of
-   * file size. Returns the hex digest, or throws `conflict` the moment disk and
-   * ledger disagree about a single byte.
+   * file size. Returns the digest **and the identity of the descriptor whose
+   * bytes were verified**, which is what the finalize intent must record — a
+   * later `lstat` may name a different inode, and adopting it would attach a
+   * verified digest to an unverified file.
+   *
+   * The path is `lstat`ed first for the cheap refusals, but the authoritative
+   * identity check is made on the `fstat` of the `O_NOFOLLOW` descriptor that
+   * the bytes are actually read from: regular, the recorded device+inode, one
+   * name only, and exactly the declared size. Throws `conflict` the moment disk
+   * and ledger disagree about a single byte.
    */
-  async #verifyStage(row: UploadRow): Promise<string> {
+  async #verifyStage(row: UploadRow): Promise<{ digest: string; dev: number; ino: number }> {
     const stage = await this.#stagePath(row);
     const st = await lstatOrNull(stage);
     if (st === null || !st.isFile()) throw new UploadError('io_failed');
@@ -1435,6 +1812,18 @@ export class UploadsService {
 
     const fh = await open(stage, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
+      // The path was lstat'ed above; the *descriptor* is what the bytes come
+      // from, so the descriptor is what has to carry the recorded identity. A
+      // stage replaced between the lstat and this open is refused here instead
+      // of being hashed and promoted under the journal's name.
+      const opened = await fh.stat();
+      if (!opened.isFile()) throw new UploadError('io_failed');
+      if (opened.dev !== row.stage_dev || opened.ino !== row.stage_ino) {
+        throw new UploadError('conflict');
+      }
+      if (opened.nlink !== 1) throw new UploadError('io_failed');
+      if (opened.size !== row.bytes) throw new UploadError('conflict');
+
       const whole = createHash('sha256');
       let idx = 0;
       let hasher: ReturnType<typeof createHash> | null = chunks.length > 0 ? createHash('sha256') : null;
@@ -1470,7 +1859,7 @@ export class UploadsService {
       for (let i = 0; i < chunks.length; i += 1) {
         if (computed[i] !== chunks[i]?.sha256) throw new UploadError('conflict');
       }
-      return whole.digest('hex');
+      return { digest: whole.digest('hex'), dev: opened.dev, ino: opened.ino };
     } finally {
       await closeQuietly(fh);
     }
@@ -1485,7 +1874,7 @@ export class UploadsService {
 
         // A committed upload answers every finalize the same way: with its etag.
         if (row.state === 'committed') {
-          const done = await this.reconcile(row);
+          const done = await this.#reconcileLocked(row);
           if (done.row.state === 'committed' && done.etag !== null) {
             return { etag: done.etag, bytes: done.row.bytes };
           }
@@ -1496,7 +1885,7 @@ export class UploadsService {
         // Reconcile decides whether the link landed (commit) or never happened
         // (reset to open) — the client is never asked to guess.
         if (row.state === 'finalizing') {
-          const rec = await this.reconcile(row);
+          const rec = await this.#reconcileLocked(row);
           if (rec.row.state === 'committed' && rec.etag !== null) {
             return { etag: rec.etag, bytes: rec.row.bytes };
           }
@@ -1506,36 +1895,41 @@ export class UploadsService {
 
         if (row.received !== row.bytes) throw new UploadError('conflict');
 
-        // Verify the whole staging file against its ledger, computing the digest.
-        const digest = await this.#verifyStage(row);
+        // Verify the whole staging file against its ledger, computing the digest
+        // AND pinning the identity of the descriptor the bytes came from.
+        const verified = await this.#verifyStage(row);
 
         // Record the finalize intent durably BEFORE the link: identity + digest.
-        const stage = await this.#stagePath(row);
-        const st = await lstatOrNull(stage);
-        if (st === null) throw new UploadError('io_failed');
+        // The identity recorded is the one that was just *verified*, never a
+        // fresh `lstat` — a stage swapped in the window between the verification
+        // and this line must not become the file the journal claims to own.
         this.#db
           .prepare(
             `UPDATE uploads SET state = 'finalizing', stage_dev = ?, stage_ino = ?,
                                 expect_bytes = ?, expect_sha256 = ?, updated_at = ?
               WHERE id = ? AND state = 'open'`,
           )
-          .run(st.dev, st.ino, row.bytes, digest, isoFrom(this.#clock.now()), row.id);
+          .run(verified.dev, verified.ino, row.bytes, verified.digest, isoFrom(this.#clock.now()), row.id);
         const intent = this.#reload(row.id);
         if (intent.state !== 'finalizing') throw new UploadError('conflict');
+        await this.#holdFinalizeAfterIntent?.();
 
+        const stage = await this.#stagePath(row);
         const target = await this.#files.uploadTarget(intent.project_uuid, intent.path);
         if (target.exists) throw new UploadError('exists');
         await this.#files.linkExclusive(stage, target.absolute);
+        await this.#holdFinalizeAfterLink?.();
         if (this.#failAfterLink) throw new UploadError('io_failed');
 
         // The link is not the commit. Before the audit row and the etag are
         // written, the destination is re-read: it must still carry the recorded
         // inode, be exactly the promised size, still have the stage as its only
-        // other name and still hash to the promised digest. A destination
-        // altered in the window between the link and this line fails closed as
-        // `io_failed` — the row stays `finalizing` and reconciliation decides —
-        // rather than being committed and audited under bytes it no longer
-        // holds.
+        // other name and still hash to the promised digest — the hash read from
+        // a descriptor whose own `fstat` matched that same identity. A
+        // destination altered in the window between the link and this line fails
+        // closed as `io_failed` — the row stays `finalizing` and reconciliation
+        // decides — rather than being committed and audited under bytes it no
+        // longer holds.
         const linked = await lstatOrNull(target.absolute);
         if (linked === null || !(await this.#provenDestination(this.#reload(row.id), target.absolute, linked))) {
           throw new UploadError('io_failed');
@@ -1571,7 +1965,7 @@ export class UploadsService {
         if (row.recovery === 'unknown') throw new UploadError('conflict');
 
         if (row.state === 'finalizing') {
-          const rec = await this.reconcile(row);
+          const rec = await this.#reconcileLocked(row);
           if (rec.row.state === 'committed') throw new UploadError('conflict');
           if (rec.row.state === 'finalizing') throw new UploadError('conflict');
           row = rec.row;
@@ -1611,10 +2005,15 @@ export class UploadsService {
       try {
         const row = this.#reload(id);
         if (row.state !== 'finalizing') continue;
-        await this.#locked(row.id, async () => {
-          await this.reconcile(this.#reload(id));
-        });
+        // One guard per row, and the private locked implementation inside it —
+        // the guard is deliberately not reentrant, so calling the public
+        // `reconcile` here would nest `#locked` and always throw `conflict`.
+        await this.#locked(row.id, () => this.#reconcileLocked(this.#reload(id)));
       } catch (err) {
+        // A *systemic* database failure is re-thrown: the journal is unusable,
+        // so reporting a clean boot while its state is unreadable would hide
+        // corruption. Only a per-row filesystem/job failure is isolated here.
+        if (isDbError(err)) throw err;
         // One row that cannot be reconciled — an unusable staging directory, a
         // volume that vanished mid-inspection — fails *closed and alone*: it is
         // quarantined with its evidence left on disk and boot recovery
@@ -1627,7 +2026,9 @@ export class UploadsService {
         });
         try {
           this.#quarantine(this.#reload(id), 'reconcile_failed');
-        } catch {
+        } catch (qerr) {
+          // A systemic database failure while quarantining is still systemic.
+          if (isDbError(qerr)) throw qerr;
           // The row itself is unreadable; there is nothing left to quarantine.
         }
       }
@@ -1669,11 +2070,30 @@ export class UploadsService {
     let orphanStages = 0;
     let reclaimedStages = 0;
 
+    // Per-row isolation: a filesystem or job failure on one row (an unusable
+    // staging directory, a volume that vanished mid-inspection, a refusal to
+    // unlink) is logged and skipped so the healthy rows after it are still
+    // swept. A *systemic* database error is re-thrown out of the pass rather
+    // than reported as a clean result, because a sweep that could not read the
+    // journal has not done its job — swallowing it would hide corruption.
+    const sweepRow = async (id: string, fn: () => Promise<void>): Promise<void> => {
+      try {
+        await this.#tryLocked(id, fn);
+      } catch (err) {
+        if (isDbError(err)) throw err;
+        this.#log({
+          message: 'upload sweep skipped one row',
+          uploadId: id,
+          errno: errnoOf(err) ?? 'unknown',
+        });
+      }
+    };
+
     const open = this.#db
       .prepare("SELECT id FROM uploads WHERE state = 'open' AND expires_at <= ?")
       .all(nowIso) as Array<{ id: string }>;
     for (const { id } of open) {
-      await this.#tryLocked(id, async () => {
+      await sweepRow(id, async () => {
         const row = this.#reload(id);
         if (row.state !== 'open') return;
         if (row.expires_at > isoFrom(this.#clock.now())) return;
@@ -1688,11 +2108,14 @@ export class UploadsService {
       .prepare("SELECT id FROM uploads WHERE state = 'finalizing'")
       .all() as Array<{ id: string }>;
     for (const { id } of finalizing) {
-      await this.#tryLocked(id, async () => {
+      await sweepRow(id, async () => {
         const row = this.#reload(id);
         if (row.state !== 'finalizing') return;
         const before = row.recovery;
-        const rec = await this.reconcile(row);
+        // The guard is already held by the sweep's admission; the public
+        // `reconcile` would nest `#locked` and throw, so the locked
+        // implementation is called directly.
+        const rec = await this.#reconcileLocked(row);
         reconciled += 1;
         if (before === null && rec.row.recovery === 'unknown') quarantined += 1;
       });
@@ -1706,7 +2129,7 @@ export class UploadsService {
       .prepare("SELECT id FROM uploads WHERE state IN ('committed','aborted','expired') AND stage_ino IS NOT NULL")
       .all() as Array<{ id: string }>;
     for (const { id } of retained) {
-      await this.#tryLocked(id, async () => {
+      await sweepRow(id, async () => {
         const row = this.#reload(id);
         if (row.stage_ino === null) return;
         if (row.state === 'committed') {
@@ -1724,7 +2147,7 @@ export class UploadsService {
       )
       .all(isoFrom(now - UPLOAD_RETENTION_MS)) as Array<{ id: string }>;
     for (const { id } of terminal) {
-      await this.#tryLocked(id, async () => {
+      await sweepRow(id, async () => {
         const row = this.#reload(id);
         if (row.state === 'finalizing' || row.state === 'open') return;
         const stage = await this.#stagePath(row);

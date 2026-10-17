@@ -16,7 +16,7 @@ import type { ErrorCode } from '../../shared/types.js';
  * belongs to it alone. What lives here is the translation layer: one table
  * mapping a typed service failure onto a status and a closed-set code, the
  * `?offset=` and body-frame parsing scoped to this plugin, and the rules for
- * what a response may carry — a `replayed` flag, an `ETag`, and never a path.
+ * what a response may carry.
  *
  * Every route is `requireFullSession` and nothing more. Uploading and reading a
  * project's files are one privilege; a step-up on finalize alone would be
@@ -30,12 +30,33 @@ import type { ErrorCode } from '../../shared/types.js';
  * body a pure octet stream — no parser ever re-frames it — and makes an
  * idempotent replay *byte-identical to the original request*, which is what
  * lets the service answer one from the ledger without re-reading a file.
+ *
+ * ── The exact wire contract ─────────────────────────────────────────────────
+ *
+ * - **create** → `201` (new job) or `200` (exact idempotent replay), body an
+ *   `UploadView`: `{ uploadId, received, bytes, maxBytes, chunkBytes, state,
+ *   expiresAt }`. There is **no `replayed` field**; `received` is the durable
+ *   acknowledged prefix, not evidence of *which* request set it.
+ * - **append** → `200`, body the same `UploadView` with the advanced
+ *   `received`.
+ * - **status** → `200`, body the `UploadView`.
+ * - **finalize** → `200`, body `{ etag, bytes }` and a matching `ETag` header,
+ *   only ever from a proven commit.
+ * - **abort** → `200`, body the terminal `UploadView`.
  */
 export interface UploadRoutesOptions {
   /** The one service instance, built in `app.ts` beside the file service. */
   readonly uploads: UploadsService;
   /** `PANEL_UPLOAD_MAX_BYTES`, decided once in `env.ts` — routes read no env vars. */
   readonly uploadMaxBytes: number;
+  /**
+   * The API-scope set of connections whose body was refused before it was
+   * consumed. Supplied by `routes/api.ts`, which also runs the ancestor hook
+   * that hijacks any later request on a marked connection — so a refusal here
+   * prevents a pipelined mutation in *another* plugin, not only the upload
+   * routes, from acting on unread bytes.
+   */
+  readonly refusedConnections: WeakSet<object>;
 }
 
 /** What a refusal becomes on the wire: a status and a code from the closed set. */
@@ -164,9 +185,12 @@ function offsetOf(req: FastifyRequest): number {
  * The upload body: the raw stream the parser handed over, never a buffer of it.
  *
  * This is the same shape `routes/files.ts` uses for the legacy single-request
- * upload, and for the same reason: a chunk is bounded by the *service's*
- * allowance while it reads, so nothing here ever holds a whole chunk — let
- * alone a whole file — in memory.
+ * upload. The route never buffers the body itself; it hands the lazy stream to
+ * `UploadsService.appendChunk`, whose reader copies at most the job's
+ * *allowance* — `min(chunkBytes, bytes - received)` plus one overflow sentinel
+ * — into one owned buffer. So the reader may hold a bounded whole **chunk**
+ * (never a whole file), and the ceiling on retained memory is that allowance
+ * regardless of how large a TCP read the source hands over.
  */
 function streamBody(req: FastifyRequest): NodeJS.ReadableStream {
   const body = req.body;
@@ -196,17 +220,16 @@ export default async function uploadRoutes(app: FastifyInstance, opts: UploadRou
   //
   // Node parses whatever has already arrived in the same segment, so
   // `Connection: close` alone cannot stop a pipelined follow-on request from
-  // being *emitted* — it only stops its response from being written. This
-  // per-connection mark is set in the same synchronous step that refuses a
-  // body, and every route in this plugin checks it first: a request arriving
-  // on a marked connection is hijacked (`reply.hijack()` makes `reply.sent`
-  // true, which ends the hook chain before any handler runs), so unread bytes
-  // can never become a mutation the client never got an answer for.
-  const refused = new WeakSet<object>();
-
-  /** Refuse everything after a refusal: same connection, no second answer. */
-  const guardRefused = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    if (refused.has(req.raw.socket)) reply.hijack();
+  // being *emitted* — it only stops its response from being written. The set of
+  // refused connections lives at the API ancestor scope (`routes/api.ts`), and
+  // the hook *there* hijacks any later request on a marked connection, so a
+  // refusal in this plugin also stops a pipelined mutation in a *different*
+  // plugin from acting on unread bytes. This plugin only *marks* the connection
+  // in the same synchronous step that refuses a body, and pauses the socket so
+  // the bytes still in flight are never parsed as the next request.
+  const markRefused = (req: FastifyRequest, reply: FastifyReply): void => {
+    opts.refusedConnections.add(req.raw.socket);
+    reply.header('Connection', 'close');
   };
 
   /**
@@ -219,49 +242,69 @@ export default async function uploadRoutes(app: FastifyInstance, opts: UploadRou
     socket?.pause?.();
   };
 
+  /** Refuse a body: mark the connection, pause the socket, answer 413 + close. */
+  const refuseBody = (req: FastifyRequest, reply: FastifyReply, message: string): HttpError => {
+    markRefused(req, reply);
+    pauseBody(req);
+    return new HttpError(413, message, 'too_large');
+  };
+
   /**
-   * The earliest admission for a body-bearing chunk, run before the body is
-   * read and before the session preHandler. Two bounds are judged here, both
-   * purely from the request frame and the journal: the chunk ceiling (P6b1's
-   * early 413) and what this upload may still *accept* —
-   * `min(chunkBytes, bytes - received)` — which the service answers without a
-   * session on purpose: ownership is still enforced by `appendChunk`, and the
-   * only answer this hook can produce is a refusal of a body the protocol
-   * would refuse a few milliseconds later anyway. A refusal marks the
-   * connection, pauses it and answers 413 with `Connection: close`, so the
-   * unread bytes are never parsed as the next request.
+   * The **constant** chunk ceiling (P6b1's early 413), judged in `onRequest`
+   * before the body is read and before the session preHandler. This bound is
+   * independent of whether the upload exists, of who owns it, and of any
+   * journal value — it is the same public `chunkBytes` number every client is
+   * told at create time — so it is safe to judge here and reveals nothing an
+   * unauthenticated caller could not already know. A declared length over the
+   * ceiling is refused with `Connection: close` so the unread bytes never
+   * become a pipelined request. An unframed body has no declaration to judge
+   * and is policed by the read itself.
    */
-  const admitChunk = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    if (refused.has(req.raw.socket)) {
-      reply.hijack();
-      return;
-    }
+  const admitCeiling = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const declared = req.headers['content-length'];
     if (declaredLengthOverChunk(declared, uploads.chunkBytes)) {
-      refused.add(req.raw.socket);
-      reply.header('Connection', 'close');
-      pauseBody(req);
-      throw new HttpError(413, 'chunk too large', 'too_large');
+      throw refuseBody(req, reply, 'chunk too large');
     }
-    if (typeof declared !== 'string' || !/^\d+$/.test(declared)) return; // unframed: the read itself polices it
+  };
+
+  /**
+   * The **job-specific** bound, judged in `preHandler` *after*
+   * `requireFullSession` has admitted a full session. Unlike the constant
+   * ceiling, this bound depends on the journal — what *this* upload, owned by
+   * *this* session, may still accept — so it is only ever computed once a full
+   * session is admitted and ownership has been resolved by `(project, session,
+   * uploadId)` inside `chunkAdmission`. The previous shape asked the service
+   * with no session, before the session check, which turned a 413-vs-404
+   * difference into an existence/size oracle any session could probe.
+   *
+   * A refusal here still marks the connection and closes it, because the body
+   * has not been read yet — the streaming parser hands the route a lazy stream,
+   * so no byte is consumed until `appendChunk` reads it.
+   */
+  const admitJobBound = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    const declared = req.headers['content-length'];
+    if (typeof declared !== 'string' || !/^\d+$/.test(declared)) return; // unframed: the read polices it
     // `?offset=` as parsed for the hook only: a malformed offset is the
     // handler's 400 to give, so the hook simply declines to answer a bound.
     const rawOffset = (req.query as { offset?: unknown } | undefined)?.offset;
     const offset = typeof rawOffset === 'string' && /^\d+$/.test(rawOffset) ? Number(rawOffset) : null;
     let admission: { allowed: number | null };
     try {
-      admission = uploads.chunkAdmission({ projectUuid: uuidOf(req), uploadId: uploadIdOf(req), offset });
+      admission = uploads.chunkAdmission({
+        projectUuid: uuidOf(req),
+        sessionId: req.session!.id,
+        uploadId: uploadIdOf(req),
+        offset,
+      });
     } catch {
-      // Unknown or malformed id: the ordinary handler answers it (404), after
-      // the session check — this hook never speaks for ownership.
+      // Unknown id, another project, or another session: `not_found`. The
+      // ordinary handler answers it (404) after the same ownership resolution —
+      // this hook never widens what an unauthorized caller can learn.
       return;
     }
     if (admission.allowed === null) return; // not open: the state machine answers
     if (Number(declared) > admission.allowed) {
-      refused.add(req.raw.socket);
-      reply.header('Connection', 'close');
-      pauseBody(req);
-      throw new HttpError(413, 'chunk too large', 'too_large');
+      throw refuseBody(req, reply, 'chunk too large');
     }
   };
 
@@ -272,7 +315,7 @@ export default async function uploadRoutes(app: FastifyInstance, opts: UploadRou
   // whether `requestId` matched an existing row with identical metadata — so
   // the route asks rather than guessing, and the client learns whether it may
   // begin appending from the status alone.
-  app.post('/api/projects/:uuid/uploads', { preHandler: requireFullSession, onRequest: [guardRefused] }, async (req, reply) => {
+  app.post('/api/projects/:uuid/uploads', { preHandler: requireFullSession }, async (req, reply) => {
     try {
       const { path, bytes, requestId } = parseBody(uploadCreateBody, req.body);
       if (bytes > opts.uploadMaxBytes) throw new HttpError(413, 'upload too large', 'too_large');
@@ -292,23 +335,47 @@ export default async function uploadRoutes(app: FastifyInstance, opts: UploadRou
 
   // ── 2 · append a chunk ────────────────────────────────────────────────────
   //
-  // Both bounds a body can break are refused before it is read: the chunk
-  // ceiling (P6b1's early 413, unchanged) and the *remaining allowance* of this
-  // upload — a declared length that fits the ceiling but not the job is the
-  // same refusal, answered from the journal rather than from the disk. The
-  // unframed case (`Transfer-Encoding: chunked`) has no declaration to judge,
-  // so `UploadsService` counts the bytes as they are read and refuses one past
-  // the allowance — with the same close-the-connection discipline below,
-  // because a body that was not consumed must never become a pipelined
-  // request.
+  // Both bounds a body can break are refused before it is read, but at the
+  // point in the lifecycle each is allowed to know. The **constant** chunk
+  // ceiling runs in `onRequest` — it depends on nothing but the public
+  // `chunkBytes` number, so it is safe before auth and answers P6b1's early
+  // 413. The **job-specific** remaining allowance runs in `preHandler` *after*
+  // `requireFullSession`, because it depends on the journal and must be
+  // ownership-scoped to `(project, session, uploadId)` so it cannot become an
+  // existence oracle. A declared length that fits the ceiling but not the job
+  // is the same 413 refusal, answered from the journal. The unframed case
+  // (`Transfer-Encoding: chunked`) has no declaration to judge, so
+  // `UploadsService` counts the bytes as they are read and refuses one past
+  // the allowance — marking and closing the connection, because a body that
+  // was not consumed must never become a pipelined request.
   app.put(
     '/api/projects/:uuid/uploads/:uploadId/chunk',
-    { preHandler: requireFullSession, onRequest: [admitChunk] },
+    { onRequest: [admitCeiling], preHandler: [requireFullSession, admitJobBound] },
     async (req, reply) => {
+      // The body, obtained first: a non-stream body was already consumed by its
+      // parser, while the octet-stream parser hands the raw stream over
+      // untouched — so only the latter is a body whose bytes are still
+      // *unread* when this handler answers.
+      let source: NodeJS.ReadableStream;
+      try {
+        source = streamBody(req);
+      } catch (err) {
+        throw failed(req.log, err);
+      }
+      // Whether the reader reached the end of the body. Attached before the
+      // service is called (and removed in `finally`, so it outlives nothing):
+      // an error thrown with `consumed === false` means unread bytes are still
+      // on the socket, and every such refusal — an oversized chunk, an oversized
+      // replay, a forward gap, a bad digest, an unknown or foreign id — must
+      // mark the connection and close it, exactly like the early 413.
+      let consumed = false;
+      const onConsumed = (): void => {
+        consumed = true;
+      };
+      source.once('end', onConsumed);
       try {
         const offset = offsetOf(req);
         const sha256 = digestOf(req);
-        const source = streamBody(req);
         return await uploads.appendChunk({
           projectUuid: uuidOf(req),
           sessionId: req.session!.id,
@@ -319,26 +386,35 @@ export default async function uploadRoutes(app: FastifyInstance, opts: UploadRou
           declaredLength: req.headers['content-length'],
         });
       } catch (err) {
-        // An overrun detected while reading — an unframed body that ran past
-        // the allowance — is refused exactly like a declared one: the socket
-        // is marked and paused so the bytes still in flight are never parsed
-        // as the next request, and the connection closes with the answer.
-        if (err instanceof UploadError && err.code === 'too_large') {
-          refused.add(req.raw.socket);
-          reply.header('Connection', 'close');
+        const failure = failed(req.log, err);
+        if (!consumed) {
+          // A refusal reached before any body byte was read — including the
+          // `too_large` an oversized replay raises after its overflow — marks
+          // and pauses the socket so the bytes still in flight are never
+          // parsed as the next request, and the answer carries
+          // `Connection: close`. A refusal the reader raised *after* consuming
+          // the whole body (a digest mismatch, a short body) leaves the
+          // connection untouched: there are no unread bytes to become a
+          // pipelined request, and normal keep-alive is preserved.
+          markRefused(req, reply);
           pauseBody(req);
         }
-        throw failed(req.log, err);
+        throw failure;
+      } finally {
+        source.off('end', onConsumed);
       }
     },
   );
 
   // ── 3 · status ────────────────────────────────────────────────────────────
   //
-  // A read, and the one route that reports `replayed` — the client polls this
-  // after a lost response to learn whether a chunk landed, and the flag is the
-  // difference between "resend it" and "you are already past that offset".
-  app.get('/api/projects/:uuid/uploads/:uploadId', { preHandler: requireFullSession, onRequest: [guardRefused] }, async (req) => {
+  // A read, and the route a client polls after a lost response to learn how far
+  // the journal has acknowledged (`received`). There is **no `replayed` flag**:
+  // `received` is the durable acknowledged prefix, not evidence of which
+  // identical request set it, and a client that must distinguish "resend it"
+  // from "you are already past that offset" does so by comparing `received`
+  // against the offset it sent.
+  app.get('/api/projects/:uuid/uploads/:uploadId', { preHandler: requireFullSession }, async (req) => {
     try {
       return await uploads.status({
         projectUuid: uuidOf(req),
@@ -359,7 +435,7 @@ export default async function uploadRoutes(app: FastifyInstance, opts: UploadRou
   // provable, and the client should re-read status rather than assume.
   app.post(
     '/api/projects/:uuid/uploads/:uploadId/finalize',
-    { preHandler: requireFullSession, onRequest: [guardRefused] },
+    { preHandler: requireFullSession },
     async (req, reply) => {
       try {
         const result = await uploads.finalize({
@@ -378,13 +454,13 @@ export default async function uploadRoutes(app: FastifyInstance, opts: UploadRou
   // ── 5 · abort ─────────────────────────────────────────────────────────────
   //
   // Idempotent by construction: an already-aborted or already-expired upload
-  // answers the same view it had, so a retried abort is safe and a client that
-  // lost the response does not have to care which answer it got first. A
-  // *committed* upload cannot be aborted — its bytes are already in the
-  // workspace and audited — and is answered `conflict`.
+  // answers `200` with the same terminal view it had, so a retried abort is
+  // safe and a client that lost the response does not have to care which answer
+  // it got first. A *committed* upload cannot be aborted — its bytes are
+  // already in the workspace and audited — and is answered `conflict`.
   app.post(
     '/api/projects/:uuid/uploads/:uploadId/abort',
-    { preHandler: requireFullSession, onRequest: [guardRefused] },
+    { preHandler: requireFullSession },
     async (req) => {
       try {
         return await uploads.abort({

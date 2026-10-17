@@ -383,11 +383,13 @@ describe('the unchanged session limiter charges the new endpoints', () => {
 // delivered *before* any body byte, nor that the connection then closed cleanly.
 // Only a real socket that we deliberately under-fill can show that.
 
-const rawCsrf = (): string => {
-  const session = ctx.app.auth.sessions.resolve(account.cookie);
-  if (session === null) throw new Error('no session for the enrolled account');
-  return csrfTokenFor(session.id, hashToken(account.cookie));
+const rawCsrfOf = (cookie: string): string => {
+  const session = ctx.app.auth.sessions.resolve(cookie);
+  if (session === null) throw new Error('no session for the cookie');
+  return csrfTokenFor(session.id, hashToken(cookie));
 };
+
+const rawCsrf = (): string => rawCsrfOf(account.cookie);
 
 /** The reply's body, de-chunked when the reply is chunked, verbatim when counted. */
 function bodyOf(raw: string): string {
@@ -545,6 +547,37 @@ async function rawRequest(
   });
 }
 
+/** Everything a chunk PUT's head needs; the owner's session by default. */
+interface ChunkHeadSpec {
+  readonly uploadId: string;
+  readonly offset: number;
+  readonly framing: { contentLength?: string; chunked?: boolean };
+  readonly digest: string;
+  /** The session cookie to present — another full session, to prove scoping. */
+  readonly cookie?: string;
+  /** Its CSRF half; derived from `cookie` when omitted. */
+  readonly csrf?: string;
+}
+
+/** The head of a chunk PUT, with either a declared length or a chunked transfer. */
+function chunkHeadFor(origin: string, spec: ChunkHeadSpec): string {
+  const target = new URL(origin);
+  const cookie = spec.cookie ?? account.cookie;
+  const csrf = spec.csrf ?? rawCsrfOf(cookie);
+  const path = ctx.url(`/api/projects/${project.uuid}/uploads/${spec.uploadId}/chunk?offset=${spec.offset}`);
+  const body =
+    `PUT ${path} HTTP/1.1\r\n` +
+    `Host: ${target.host}\r\n` +
+    `Cookie: ${SESSION_COOKIE}=${cookie}; ${CSRF_COOKIE}=${csrf}\r\n` +
+    `${CSRF_HEADER}: ${csrf}\r\n` +
+    `Content-Type: application/octet-stream\r\n`;
+  const frame =
+    spec.framing.chunked === true
+      ? `Transfer-Encoding: chunked\r\n`
+      : `Content-Length: ${spec.framing.contentLength ?? '0'}\r\n`;
+  return body + frame + `x-upload-sha256: ${spec.digest}\r\n\r\n`;
+}
+
 /** The head of a chunk PUT, with either a declared length or a chunked transfer. */
 function chunkHead(
   origin: string,
@@ -553,19 +586,7 @@ function chunkHead(
   framing: { contentLength?: string; chunked?: boolean },
   digest: string,
 ): string {
-  const target = new URL(origin);
-  const path = ctx.url(`/api/projects/${project.uuid}/uploads/${uploadId}/chunk?offset=${offset}`);
-  const body =
-    `PUT ${path} HTTP/1.1\r\n` +
-    `Host: ${target.host}\r\n` +
-    `Cookie: ${SESSION_COOKIE}=${account.cookie}; ${CSRF_COOKIE}=${rawCsrf()}\r\n` +
-    `${CSRF_HEADER}: ${rawCsrf()}\r\n` +
-    `Content-Type: application/octet-stream\r\n`;
-  const frame =
-    framing.chunked === true
-      ? `Transfer-Encoding: chunked\r\n`
-      : `Content-Length: ${framing.contentLength ?? '0'}\r\n`;
-  return body + frame + `x-upload-sha256: ${digest}\r\n\r\n`;
+  return chunkHeadFor(origin, { uploadId, offset, framing, digest });
 }
 
 /** A pipelined follow-on: a mutation whose execution would be visible in the journal. */
@@ -578,6 +599,36 @@ function abortHead(origin: string, uploadId: string): string {
     `Cookie: ${SESSION_COOKIE}=${account.cookie}; ${CSRF_COOKIE}=${rawCsrf()}\r\n` +
     `${CSRF_HEADER}: ${rawCsrf()}\r\n` +
     `Content-Length: 0\r\n\r\n`
+  );
+}
+
+/**
+ * A pipelined mutation in a DIFFERENT plugin: `POST /api/projects` really creates
+ * a project, so its execution is visible in the project list rather than only in
+ * the upload journal.
+ */
+function projectPostHead(origin: string, slug: string): string {
+  const target = new URL(origin);
+  const csrf = rawCsrf();
+  const payload = JSON.stringify({ slug });
+  return (
+    `POST ${ctx.url('/api/projects')} HTTP/1.1\r\n` +
+    `Host: ${target.host}\r\n` +
+    `Cookie: ${SESSION_COOKIE}=${account.cookie}; ${CSRF_COOKIE}=${csrf}\r\n` +
+    `${CSRF_HEADER}: ${csrf}\r\n` +
+    `Content-Type: application/json\r\n` +
+    `Content-Length: ${Buffer.byteLength(payload)}\r\n\r\n${payload}`
+  );
+}
+
+/** A plain GET on its own connection, opting out of keep-alive: a liveness probe. */
+function getHead(origin: string, path: string): string {
+  const target = new URL(origin);
+  return (
+    `GET ${ctx.url(path)} HTTP/1.1\r\n` +
+    `Host: ${target.host}\r\n` +
+    `Cookie: ${SESSION_COOKIE}=${account.cookie}\r\n` +
+    `Connection: close\r\n\r\n`
   );
 }
 
@@ -756,5 +807,250 @@ describe('concurrent operations are single-flighted per upload', () => {
     const uploaded = (audit.json() as { entries: { event: string; meta: Record<string, unknown> }[] }).entries
       .filter((e) => e.event === 'file.uploaded' && e.meta.path === 'race.bin');
     expect(uploaded.length, 'exactly one file.uploaded audit row').toBe(1);
+  });
+});
+
+// ── every body-refusing path answers, closes, and leaks no oracle (P6b2g) ─────
+//
+// Finding 2: the job-specific bound must be judged only after a full session is
+// admitted and ownership is resolved, so a 413-vs-404 difference can never be
+// probed by a session that does not own the job; every path that refuses before
+// consuming a body must answer a delivered JSON error (never a status-0 reset)
+// and close the connection so the unread bytes cannot become a pipelined
+// request — in this plugin or any other.
+
+/** The full status view of an upload, for before/after equality. */
+const viewOf = async (id: string): Promise<unknown> => (await statusOf(id)).json();
+
+describe('every body-refusing path answers, closes, and leaks no oracle (P6b2g)', () => {
+  it('an authorized owner over the job bound is refused 413 headers-only, before a body byte', async () => {
+    // A job of 1 byte: a Content-Length of 2 fits the public chunk ceiling but
+    // not this job's remaining allowance of 1 — the exact refusal that must be
+    // reachable by the owner alone.
+    const { uploadId } = (await create('bound-early.bin', 1)).json() as { uploadId: string };
+    const before = await viewOf(uploadId);
+    const origin = await listenLoopback(ctx.app);
+    const head = chunkHeadFor(origin, {
+      uploadId,
+      offset: 0,
+      framing: { contentLength: '2' },
+      digest: sha(Buffer.from('ab')),
+    });
+
+    // Head only: the declared body is never sent, yet the reply must arrive —
+    // the bound was judged without reading a byte of it.
+    const ex = await rawExchange(origin, head);
+
+    expect(ex.status, ex.raw).toBe(413);
+    expect(JSON.parse(ex.body)).toEqual({ error: STATUS_CODES[413], code: 'too_large' });
+    expect(ex.bytesWritten, 'no body byte was transmitted').toBe(Buffer.byteLength(head));
+    expect(ex.responses, 'the refused connection answered exactly once').toBe(1);
+    expect(ex.receivedMs, ex.raw).not.toBeNull();
+    expect(ex.receivedMs as number).toBeLessThan(3000);
+    expect(ex.raw.slice(0, ex.raw.indexOf('\r\n\r\n'))).toMatch(/^connection:\s*close$/im);
+    expect(ex.closed, 'the rejected connection was not closed safely').toBe(true);
+    // The journal is untouched — even its deadline.
+    expect(await viewOf(uploadId)).toEqual(before);
+    expect(before).toMatchObject({ received: 0, state: 'open' });
+  });
+
+  it('another full session and an unknown id answer the same 404, byte for byte, with the bound as bait', async () => {
+    // The same 1-byte job: a Content-Length of 2 would be a 413 for the owner.
+    // If the bound were judged before ownership, the foreign session's answer
+    // would differ from the unknown id's — an existence/size oracle. The owner
+    // below proves the bait is real.
+    const { uploadId } = (await create('scoping.bin', 1)).json() as { uploadId: string };
+    const origin = await listenLoopback(ctx.app);
+    const other = (await loginFully(ctx, account.secret)).cookie;
+    const unknownId = randomBytes(16).toString('base64url');
+    const body = Buffer.from('ab');
+    const bait = { offset: 0, framing: { contentLength: '2' }, digest: sha(body) } as const;
+
+    // The owner, same request, via inject: the bound refuses it.
+    expectError(await chunk(uploadId, 0, body, { declared: '2' }), 413, 'too_large');
+
+    // A different full session, on the real wire, with the body actually sent.
+    const foreign = await rawRequest(origin, {
+      head: chunkHeadFor(origin, { uploadId, ...bait, cookie: other }),
+      payload: body,
+    });
+    // A well-formed id that exists nowhere, same request.
+    const missing = await rawRequest(origin, {
+      head: chunkHeadFor(origin, { uploadId: unknownId, ...bait }),
+      payload: body,
+    });
+
+    expect(foreign.status, foreign.raw).toBe(404);
+    expect(missing.status, missing.raw).toBe(404);
+    expect(JSON.parse(foreign.body)).toEqual({ error: STATUS_CODES[404], code: 'not_found' });
+    expect(foreign.body, 'another session’s 404 must be indistinguishable from a missing id’s').toBe(missing.body);
+    for (const ex of [foreign, missing]) {
+      expect(ex.raw.slice(0, ex.raw.indexOf('\r\n\r\n'))).toMatch(/^connection:\s*close$/im);
+      expect(ex.closed, 'the rejected connection was not closed safely').toBe(true);
+      expect(ex.responses, 'the refused connection answered exactly once').toBe(1);
+    }
+    // The real job advanced nothing.
+    expect(await viewOf(uploadId)).toMatchObject({ received: 0, state: 'open' });
+  });
+
+  it('no session and a pre-session cookie are the same delivered 401, never a bound 413', async () => {
+    const { uploadId } = (await create('auth-gate.bin', 1)).json() as { uploadId: string };
+    const before = await viewOf(uploadId);
+    const origin = await listenLoopback(ctx.app);
+    const pre = ctx.cookieFrom(await postLogin(ctx));
+    expect(pre, 'the password step must set a pre-session cookie').not.toBeNull();
+
+    const headBare =
+      `PUT ${ctx.url(`/api/projects/${project.uuid}/uploads/${uploadId}/chunk?offset=0`)} HTTP/1.1\r\n` +
+      `Host: ${new URL(origin).host}\r\n` +
+      `Content-Type: application/octet-stream\r\n` +
+      `Connection: close\r\n` +
+      `Content-Length: 2\r\n` +
+      `x-upload-sha256: ${sha(Buffer.from('ab'))}\r\n\r\n`;
+    const csrf = rawCsrfOf(pre as string);
+    const headPre =
+      `PUT ${ctx.url(`/api/projects/${project.uuid}/uploads/${uploadId}/chunk?offset=0`)} HTTP/1.1\r\n` +
+      `Host: ${new URL(origin).host}\r\n` +
+      `Cookie: ${SESSION_COOKIE}=${pre}; ${CSRF_COOKIE}=${csrf}\r\n` +
+      `${CSRF_HEADER}: ${csrf}\r\n` +
+      `Content-Type: application/octet-stream\r\n` +
+      `Connection: close\r\n` +
+      `Content-Length: 2\r\n` +
+      `x-upload-sha256: ${sha(Buffer.from('ab'))}\r\n\r\n`;
+
+    const bare = await rawExchange(origin, headBare);
+    const partial = await rawExchange(origin, headPre);
+
+    for (const ex of [bare, partial]) {
+      expect(ex.status, ex.raw).toBe(401);
+      expect(ex.receivedMs, 'the established auth answer is delivered, not reset').not.toBeNull();
+      expect(ex.closed, 'the rejected connection was not closed safely').toBe(true);
+      expect(ex.responses, 'the refused connection answered exactly once').toBe(1);
+    }
+    expect(JSON.parse(bare.body)).toEqual({ error: STATUS_CODES[401], code: 'unauthenticated' });
+    expect(partial.body, 'a partial session answers exactly like no session').toBe(bare.body);
+    // Neither refusal ever reached the job bound, so nothing was marked or moved.
+    expect(await viewOf(uploadId)).toEqual(before);
+    expect(before).toMatchObject({ received: 0, state: 'open' });
+  });
+
+  it('an oversized replay with a counted length answers 413 too_large — never conflict — and closes', async () => {
+    // received = 8 (a chunk must carry the full allowance); a resend of offset 0
+    // carrying 9 bytes claims to replay the recorded 8-byte chunk but carries
+    // one more. The overflow must be a 413 with the connection closed, not a
+    // 409 that would leave unread bytes to become a pipelined request.
+    const { uploadId } = (await create('replay-cl.bin', 8)).json() as { uploadId: string };
+    expect((await chunk(uploadId, 0, Buffer.alloc(8, 0x72))).statusCode).toBe(200);
+    const before = await viewOf(uploadId);
+    const origin = await listenLoopback(ctx.app);
+    const body = Buffer.alloc(9, 0x72);
+
+    const ex = await rawRequest(origin, {
+      head: chunkHeadFor(origin, { uploadId, offset: 0, framing: { contentLength: '9' }, digest: sha(body) }),
+      payload: body,
+    });
+
+    expect(ex.status, ex.raw).toBe(413);
+    expect(JSON.parse(ex.body)).toEqual({ error: STATUS_CODES[413], code: 'too_large' });
+    expect(ex.raw.slice(0, ex.raw.indexOf('\r\n\r\n'))).toMatch(/^connection:\s*close$/im);
+    expect(ex.closed, 'the rejected connection was not closed safely').toBe(true);
+    expect(ex.responses, 'the refused connection answered exactly once').toBe(1);
+    expect(await viewOf(uploadId)).toEqual(before);
+    expect(before).toMatchObject({ received: 8, state: 'open' });
+  });
+
+  it('an oversized replay under an unknown-length body answers 413 too_large — never conflict — and closes', async () => {
+    // The same overflow without a Content-Length to judge early: a chunked
+    // resend of 9 bytes over the recorded 8. The reader counts the overflow,
+    // and the refusal still marks and closes the connection.
+    const { uploadId } = (await create('replay-te.bin', 8)).json() as { uploadId: string };
+    expect((await chunk(uploadId, 0, Buffer.alloc(8, 0x72))).statusCode).toBe(200);
+    const before = await viewOf(uploadId);
+    const origin = await listenLoopback(ctx.app);
+    const body = Buffer.alloc(9, 0x72);
+
+    const ex = await rawRequest(origin, {
+      head: chunkHeadFor(origin, { uploadId, offset: 0, framing: { chunked: true }, digest: sha(body) }),
+      payload: chunked(body),
+    });
+
+    expect(ex.status, ex.raw).toBe(413);
+    expect(JSON.parse(ex.body)).toEqual({ error: STATUS_CODES[413], code: 'too_large' });
+    expect(ex.raw.slice(0, ex.raw.indexOf('\r\n\r\n'))).toMatch(/^connection:\s*close$/im);
+    expect(ex.closed, 'the rejected connection was not closed safely').toBe(true);
+    expect(ex.responses, 'the refused connection answered exactly once').toBe(1);
+    expect(await viewOf(uploadId)).toEqual(before);
+    expect(before).toMatchObject({ received: 8, state: 'open' });
+  });
+
+  it('a forward gap and a malformed digest refuse the unread body, each with its own code, and close', async () => {
+    const { uploadId } = (await create('early-gap.bin', 32)).json() as { uploadId: string };
+    const before = await viewOf(uploadId);
+    const origin = await listenLoopback(ctx.app);
+
+    // A gap: offset 8 is ahead of the acknowledged prefix 0. The body is here,
+    // fully sent — and must never be read to decide.
+    const gapBody = Buffer.alloc(16, 0x67);
+    const gap = await rawRequest(origin, {
+      head: chunkHeadFor(origin, { uploadId, offset: 8, framing: { contentLength: '16' }, digest: sha(gapBody) }),
+      payload: gapBody,
+    });
+    expect(gap.status, gap.raw).toBe(409);
+    expect(JSON.parse(gap.body)).toEqual({ error: STATUS_CODES[409], code: 'conflict' });
+    expect(gap.raw.slice(0, gap.raw.indexOf('\r\n\r\n'))).toMatch(/^connection:\s*close$/im);
+    expect(gap.closed, 'the rejected connection was not closed safely').toBe(true);
+    expect(gap.responses, 'the refused connection answered exactly once').toBe(1);
+
+    // A digest header that is not 64 hex characters: a 400, also before the
+    // body is read, also closing the connection behind its unread bytes.
+    const badBody = Buffer.alloc(16, 0x64);
+    const bad = await rawRequest(origin, {
+      head: chunkHeadFor(origin, { uploadId, offset: 0, framing: { contentLength: '16' }, digest: 'z'.repeat(64) }),
+      payload: badBody,
+    });
+    expect(bad.status, bad.raw).toBe(400);
+    expect(JSON.parse(bad.body)).toEqual({ error: STATUS_CODES[400], code: 'bad_request' });
+    expect(bad.raw.slice(0, bad.raw.indexOf('\r\n\r\n'))).toMatch(/^connection:\s*close$/im);
+    expect(bad.closed, 'the rejected connection was not closed safely').toBe(true);
+    expect(bad.responses, 'the refused connection answered exactly once').toBe(1);
+
+    expect(await viewOf(uploadId)).toEqual(before);
+    expect(before).toMatchObject({ received: 0, state: 'open' });
+  });
+
+  it('a refused body executes neither a pipelined follow-on nor another plugin’s mutation, and the server keeps serving', async () => {
+    const { uploadId } = (await create('pipeline.bin', 1)).json() as { uploadId: string };
+    const before = await viewOf(uploadId);
+    const origin = await listenLoopback(ctx.app);
+    const body = Buffer.from('ab');
+
+    // One segment: the refused chunk (Content-Length 2 over the allowance of
+    // 1), its body, a same-plugin abort, and a real other-plugin mutation.
+    const ex = await rawRequest(origin, {
+      head: chunkHeadFor(origin, { uploadId, offset: 0, framing: { contentLength: '2' }, digest: sha(body) }),
+      payload: body,
+      after: abortHead(origin, uploadId) + projectPostHead(origin, 'pipeline-ghost'),
+    });
+
+    expect(ex.status, ex.raw).toBe(413);
+    expect(JSON.parse(ex.body)).toEqual({ error: STATUS_CODES[413], code: 'too_large' });
+    expect(ex.responses, 'unread bytes were executed as another request').toBe(1);
+    expect(ex.closed, 'the rejected connection was not closed safely').toBe(true);
+
+    // Same plugin: the upload was not aborted.
+    expect(await viewOf(uploadId)).toEqual(before);
+    // Other plugin: the project was not created.
+    const list = await run('GET', ctx.url('/api/projects'));
+    const slugs = (list.json() as { projects: ProjectDto[] }).projects.map((p) => p.slug);
+    expect(slugs, 'the pipelined project create executed').not.toContain('pipeline-ghost');
+    const audit = await run('GET', ctx.url('/api/audit?limit=50'));
+    const uploaded = (audit.json() as { entries: { event: string; meta: Record<string, unknown> }[] }).entries
+      .filter((e) => e.event === 'file.uploaded' && e.meta.path === 'pipeline.bin');
+    expect(uploaded.length, 'no upload was committed by the refused pipeline').toBe(0);
+
+    // A fresh connection is served normally: the guard lives on the refused
+    // connection, not on the server.
+    const probe = await rawExchange(origin, getHead(origin, '/api/projects'));
+    expect(probe.status, probe.raw).toBe(200);
   });
 });

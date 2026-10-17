@@ -99,6 +99,29 @@ export const STAGING_MIN_AGE_MS = 60_000;
 export const PROJECT_JSON_VERSION = 1;
 
 /**
+ * A canonical upload id: 16 CSPRNG bytes, base64url, 22 characters. Mirrors
+ * `UPLOAD_ID_PATTERN` in `uploads.service.ts` — spelled here rather than
+ * imported so this module does not depend on the upload service (which already
+ * depends on this one). A staging name whose stem is not this shape is charged
+ * by its bytes but never matched to a journal row.
+ */
+const CANONICAL_UPLOAD_ID = /^[A-Za-z0-9_-]{22}$/;
+
+/** One regular file occupying a trusted project staging directory. */
+export interface TrustedStagingEntry {
+  /** The canonical upload id when the name is `<id>.part`; `null` for any other regular file. */
+  readonly uploadId: string | null;
+  /** `lstat` size — the real bytes this entry holds on the volume. */
+  readonly bytes: number;
+}
+
+/** The staging inventory for one project's `uploads/` directory. */
+export interface ProjectStagingInventory {
+  readonly projectUuid: string;
+  readonly entries: readonly TrustedStagingEntry[];
+}
+
+/**
  * Key names that must never appear in `project.json`. The denylist the
  * prompt requires a test over — a credential-shaped key is how a file that is
  * supposed to be metadata becomes a leak.
@@ -331,6 +354,122 @@ export class ProjectStoreService {
       throw new Error('upload staging requires a canonical project uuid');
     }
     return join(this.projectDir(uuid), 'uploads');
+  }
+
+  /**
+   * A bounded, **fail-closed** inventory of every regular file occupying every
+   * project's trusted `uploads/` staging directory, across the whole volume.
+   *
+   * ── Why this exists ─────────────────────────────────────────────────────────
+   * The reserved-bytes budget must never read unreadable staging storage as
+   * free space: an orphaned `.part` in project A is real bytes the volume holds
+   * and must still be charged when a job is created in project B. A per-project
+   * scan (the previous shape) let those orphans vanish from the *global* budget
+   * the moment the creating project changed, and returned zero on any read
+   * failure — fail-open, exactly the bug this replaces.
+   *
+   * ── The trust rules, all load-bearing ───────────────────────────────────────
+   * - An **absent** `uploads/` directory is a *provable* zero, not an error.
+   * - An `uploads/` path that is a **symlink** is untrusted and fails closed:
+   *   it could point at staging elsewhere whose bytes this scan refuses to
+   *   follow, so a provable zero is impossible.
+   * - An `uploads/` path that is any other **non-directory** (a regular file, a
+   *   fifo) is the same provable zero as an absent directory: it structurally
+   *   cannot be the parent of a `.part` entry, and `#stageDir` refuses to stage
+   *   through one, so no staging bytes can live under it.
+   * - A **regular file** inside a real staging directory is counted by `lstat`
+   *   size — never followed, never recursed into.
+   * - An **unstatable** directory or entry, or a **non-regular entry**
+   *   (subdirectory, symlink, fifo) inside a real staging directory, is
+   *   unmeasurable and fails the whole inventory closed (throws): the caller
+   *   refuses new admission rather than guessing a size or following it.
+   * - Work is **bounded**: one directory level per project, no recursion, and
+   *   only canonical-uuid project directories under `projects/` are considered.
+   *   It is synchronous because {@link ProjectStoreService} already enumerates
+   *   the trusted tree synchronously and the caller needs this inside a
+   *   better-sqlite3 transaction.
+   *
+   * Returns one entry per project that has a staging directory (including
+   * projects with no database row — a rowless directory can still be holding
+   * orphaned bytes). Never returns the data-root path.
+   */
+  uploadStagingInventory(): ProjectStagingInventory[] {
+    let names: string[];
+    try {
+      names = readdirSync(this.#projectsDir);
+    } catch (err) {
+      // `projects/` itself unreadable: nothing can be vouched for, so this is
+      // an uncertain inventory, not a zero. Absent, however, is a real zero.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw new Error('upload staging inventory unreadable: projects directory could not be listed');
+    }
+
+    const inventory: ProjectStagingInventory[] = [];
+    for (const name of names) {
+      if (!CANONICAL_UUID.test(name)) continue;
+      const projectDir = join(this.#projectsDir, name);
+      let pst;
+      try {
+        pst = lstatSync(projectDir);
+      } catch {
+        // A project directory we cannot even stat makes the whole volume's
+        // staging picture uncertain: fail closed rather than under-count.
+        throw new Error('upload staging inventory uncertain: a project directory could not be inspected');
+      }
+      if (pst.isSymbolicLink() || !pst.isDirectory()) continue;
+
+      const stageDir = join(projectDir, 'uploads');
+      let sst;
+      try {
+        sst = lstatSync(stageDir);
+      } catch (err) {
+        // Absent staging directory: a provable zero for this project.
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw new Error('upload staging inventory uncertain: a staging directory could not be inspected');
+      }
+      // A symlink is untrusted: it could point at staging elsewhere whose bytes
+      // this scan refuses to follow, so a provable zero is impossible — fail
+      // closed. Any other non-directory (a regular file, a fifo) structurally
+      // cannot be the parent of a `.part` entry, and `#stageDir` refuses to
+      // stage through one, so it provably holds zero staging bytes — the same
+      // provable zero as an absent directory, not an uncertain reading.
+      if (sst.isSymbolicLink()) {
+        throw new Error('upload staging inventory uncertain: staging directory is a symlink');
+      }
+      if (!sst.isDirectory()) continue;
+
+      let entries: string[];
+      try {
+        entries = readdirSync(stageDir);
+      } catch {
+        throw new Error('upload staging inventory uncertain: a staging directory could not be listed');
+      }
+
+      const files: TrustedStagingEntry[] = [];
+      for (const entry of entries) {
+        let est;
+        try {
+          est = lstatSync(join(stageDir, entry));
+        } catch {
+          throw new Error('upload staging inventory uncertain: a staging entry could not be measured');
+        }
+        if (!est.isFile()) {
+          // A symlink, fifo, socket or subdirectory inside the trusted staging
+          // area is unaccounted and unmeasurable without following it. Refuse
+          // admission rather than delete, follow, or silently ignore it.
+          throw new Error('upload staging inventory uncertain: an unexpected staging entry is not a regular file');
+        }
+        const uploadId = entry.endsWith('.part')
+          ? entry.slice(0, -'.part'.length)
+          : null;
+        files.push({
+          uploadId: uploadId !== null && CANONICAL_UPLOAD_ID.test(uploadId) ? uploadId : null,
+          bytes: est.size,
+        });
+      }
+      inventory.push({ projectUuid: name, entries: files });
+    }
+    return inventory;
   }
 
   claudeHomeDir(uuid: string): string {
