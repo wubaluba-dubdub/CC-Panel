@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { type Stats, constants } from 'node:fs';
+import { type Stats, constants, lstatSync, readdirSync } from 'node:fs';
 import { lstat, mkdir, open, readdir, unlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Database } from 'better-sqlite3';
@@ -178,7 +178,91 @@ async function guard<T>(fn: () => Promise<T>): Promise<T> {
   try { return await fn(); } catch (err) { throw asUploadError(err); }
 }
 
-const closeQuietly = (fh: FileHandle): Promise<void> => fh.close().catch(() => undefined);
+/**
+ * Reads at most `limit + 1` bytes of `source` into one retained buffer.
+ *
+ * The retention bound is the point of this function: the source may hand over
+ * pieces far larger than the allowance (a 4 MiB TCP read for a 64-byte chunk),
+ * and only the permitted prefix plus a single overflow sentinel is ever kept —
+ * the rest of the body is left where it belongs, unread. On overflow the source
+ * is *paused*, never destroyed: the bytes still in flight belong to the
+ * connection, and destroying the socket from inside a body read is how a
+ * refusal becomes an unclean disconnect. A source that errors or closes
+ * mid-body rejects, so a truncated body can never be mistaken for a complete
+ * short one.
+ */
+export function readBoundedChunk(
+  source: NodeJS.ReadableStream,
+  limit: number,
+): Promise<{ bytes: Buffer; over: boolean }> {
+  return new Promise<{ bytes: Buffer; over: boolean }>((resolve, reject) => {
+    const parts: Buffer[] = [];
+    let total = 0;
+    let ended = false;
+    let settled = false;
+
+    // A stream that emits `error` with no listener takes the process down, so
+    // this listener stays attached for the stream's lifetime and ignores
+    // everything after the outcome is settled.
+    const onError = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      detach();
+      reject(err);
+    };
+    const detach = (): void => {
+      source.off('data', onData);
+      source.off('end', onEnd);
+      source.off('close', onClose);
+      // The error listener is never removed: a stream that emits `error` with
+      // no listener is an uncaught exception, and the body may still be
+      // destroyed by the connection long after this read settled.
+    };
+    const onData = (piece: Buffer | string): void => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(piece) ? piece : Buffer.from(piece);
+      const room = limit + 1 - total;
+      if (buf.length >= room) {
+        // One sentinel byte past the allowance is enough to prove the body was
+        // longer than it claimed to fit; the rest is never retained.
+        parts.push(buf.subarray(0, room));
+        total += room;
+        settled = true;
+        detach();
+        source.pause();
+        resolve({ bytes: Buffer.concat(parts, total), over: true });
+        return;
+      }
+      parts.push(buf);
+      total += buf.length;
+    };
+    const onEnd = (): void => {
+      if (settled) return;
+      ended = true;
+      settled = true;
+      detach();
+      resolve({ bytes: Buffer.concat(parts, total), over: false });
+    };
+    const onClose = (): void => {
+      if (settled) return;
+      settled = true;
+      detach();
+      if (ended) {
+        resolve({ bytes: Buffer.concat(parts, total), over: false });
+        return;
+      }
+      reject(new Error('body source closed before the chunk ended'));
+    };
+
+    source.on('data', onData);
+    source.on('end', onEnd);
+    source.on('close', onClose);
+    source.on('error', onError);
+  });
+}
+
+const closeQuietly = (fh: FileHandle | null | undefined): Promise<void> =>
+  fh === null || fh === undefined ? Promise.resolve() : fh.close().catch(() => undefined);
 
 /** "Not here" is a state, not an error: every caller below decides what it means. */
 async function lstatOrNull(path: string): Promise<Stats | null> {
@@ -299,6 +383,8 @@ export interface SweepResult {
   readonly quarantined: number;
   /** Stage files in a staging directory with no journal row. Never deleted. */
   readonly orphanStages: number;
+  /** Terminal rows whose retained staging bytes this pass provably removed. */
+  readonly reclaimedStages: number;
 }
 
 /** A reconciled row plus the `etag` — non-null only when the commit is proven. */
@@ -330,6 +416,16 @@ export class UploadsService {
   readonly #failBeforeStageUnlink: boolean;
   /** Upload ids with an append/finalize/abort running right now. */
   readonly #busy = new Set<string>();
+  /**
+   * Idempotency keys with a create currently in flight. Two identical creates
+   * racing each other would both pass the replay lookup (neither has inserted
+   * yet) and the loser would fail on the UNIQUE constraint as an `io_failed`.
+   * Keyed admission refuses the loser with a bounded, retryable `conflict`
+   * instead, and the retry after either outcome converges on the same job.
+   */
+  readonly #creating = new Set<string>();
+  /** One sweep at a time: overlapping passes would double-count their work. */
+  #sweeping = false;
   /** Periodic sweep handle; `null` until `startSweep` arms it. */
   #timer: NodeJS.Timeout | null = null;
 
@@ -361,7 +457,25 @@ export class UploadsService {
   // bounded 409 is a better answer than an unbounded queue. Different uploads
   // are not serialised against each other — they share no file and no row.
   async #locked<T>(uploadId: string, fn: () => Promise<T>): Promise<T> {
-    if (this.#busy.has(uploadId)) throw new UploadError('conflict');
+    if (this.#busy.has(uploadId)) {
+      throw new UploadError('conflict');
+    }
+    this.#busy.add(uploadId);
+    try {
+      return await fn();
+    } finally {
+      this.#busy.delete(uploadId);
+    }
+  }
+
+  /**
+   * The sweep's admission: the same guard, but a busy upload is *skipped*
+   * rather than refused. The sweep is housekeeping — an upload mid-append will
+   * refresh its own TTL and finish its own cleanup — and a sweep that threw on
+   * a busy row would abort the whole pass, leaving the rows after it unaged.
+   */
+  async #tryLocked<T>(uploadId: string, fn: () => Promise<T>): Promise<T | null> {
+    if (this.#busy.has(uploadId)) return null;
     this.#busy.add(uploadId);
     try {
       return await fn();
@@ -494,63 +608,92 @@ export class UploadsService {
         if (replay.path !== input.path || replay.bytes !== input.bytes) {
           throw new UploadError('conflict');
         }
-        const reconciled = await this.reconcile(replay);
+        // A key whose job has passed its TTL is answered as the retired job it
+        // is, not replayed into life.
+        const aged = await this.#expireIfDue(replay);
+        const reconciled = await this.reconcile(aged);
         return { view: this.#view(reconciled.row, true, reconciled.etag), created: false };
       }
 
-      // Path grammar, parent existence and "is anything already there", all
-      // through the file service so containment has exactly one implementation.
-      const target = await this.#files.uploadTarget(input.projectUuid, input.path);
-      if (!target.parent) throw new UploadError('not_found');
-      if (target.exists) throw new UploadError('exists');
-
-      // The strings this job would one day audit, validated before a byte is
-      // staged — the same "validate first, mutate second" ordering `FilesService`
-      // uses, so a refused name never becomes half a change on disk.
-      this.#audit.validateMeta({
-        projectUuid: input.projectUuid,
-        path: target.relative,
-        bytes: input.bytes,
-        sha256: AUDIT_PLACEHOLDER_SHA,
-        overwrite: false,
-      });
-
-      // Same volume as the destination, decided now rather than as an EXDEV in
-      // the middle of a finalize the client has been building towards for an hour.
-      const workspace = await lstat(this.#store.workspaceDir(input.projectUuid));
-      const stageDir = await this.#stageDir(input.projectUuid);
-      if ((await lstat(stageDir)).dev !== workspace.dev) throw new UploadError('io_failed');
-
-      const now = this.#clock.now();
-      const row = this.#reserve(input, target.relative, now);
-
-      // The stage is allocated *after* the row commits, deliberately: a crash
-      // between the two leaves a row with no bytes, which the sweep expires, and
-      // never bytes with no row, which nothing could ever account for.
-      let fh: FileHandle | null = null;
-      let stage = '';
+      // ── One in-flight create per idempotency key ─────────────────────────────
+      // Two identical creates racing each other both pass the replay lookup
+      // above — neither has inserted its row yet — and the loser would land on
+      // the UNIQUE constraint, which is an `io_failed` the client cannot make
+      // sense of. The loser is refused here, with a bounded, retryable
+      // `conflict`, and its retry converges on the winner's job.
+      const flightKey = `${input.projectUuid}\u0000${input.sessionId}\u0000${input.requestId}`;
+      if (this.#creating.has(flightKey)) throw new UploadError('conflict');
+      this.#creating.add(flightKey);
       try {
-        stage = await this.#stagePath(row);
-        fh = await open(
-          stage,
-          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-          STAGE_FILE_MODE,
-        );
-        const st = await fh.stat();
-        if (!st.isFile() || st.nlink !== 1) throw new UploadError('io_failed');
-        this.#db
-          .prepare('UPDATE uploads SET stage_dev = ?, stage_ino = ?, updated_at = ? WHERE id = ?')
-          .run(st.dev, st.ino, isoFrom(now), row.id);
-      } catch (err) {
-        await closeQuietly(fh as FileHandle);
-        if (stage !== '') await unlink(stage).catch(() => undefined);
-        this.#db.prepare('DELETE FROM uploads WHERE id = ?').run(row.id);
-        throw err;
+        return await this.#openJob(input);
+      } finally {
+        this.#creating.delete(flightKey);
       }
-      await closeQuietly(fh as FileHandle);
-
-      return { view: this.#view(row, true, null), created: true };
     });
+  }
+
+  /** The creating half of {@link create}: preflight, reserve, allocate the stage. */
+  async #openJob(input: CreateInput): Promise<CreateResult> {
+    // Path grammar, parent existence and "is anything already there", all
+    // through the file service so containment has exactly one implementation.
+    const target = await this.#files.uploadTarget(input.projectUuid, input.path);
+    if (!target.parent) throw new UploadError('not_found');
+    if (target.exists) throw new UploadError('exists');
+
+    // The strings this job would one day audit, validated before a byte is
+    // staged — the same "validate first, mutate second" ordering `FilesService`
+    // uses, so a refused name never becomes half a change on disk.
+    this.#audit.validateMeta({
+      projectUuid: input.projectUuid,
+      path: target.relative,
+      bytes: input.bytes,
+      sha256: AUDIT_PLACEHOLDER_SHA,
+      overwrite: false,
+    });
+
+    // Same volume as the destination, decided now rather than as an EXDEV in
+    // the middle of a finalize the client has been building towards for an hour.
+    const workspace = await lstat(this.#store.workspaceDir(input.projectUuid));
+    const stageDir = await this.#stageDir(input.projectUuid);
+    if ((await lstat(stageDir)).dev !== workspace.dev) throw new UploadError('io_failed');
+
+    const now = this.#clock.now();
+    const row = this.#reserve(input, target.relative, now);
+
+    // The stage is allocated *after* the row commits, deliberately: a crash
+    // between the two leaves a row with no bytes, which the sweep expires, and
+    // never bytes with no row, which nothing could ever account for.
+    let fh: FileHandle | null = null;
+    let created = false;
+    let stage = '';
+    try {
+      stage = await this.#stagePath(row);
+      fh = await open(
+        stage,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        STAGE_FILE_MODE,
+      );
+      created = true;
+      const st = await fh.stat();
+      if (!st.isFile() || st.nlink !== 1) throw new UploadError('io_failed');
+      this.#db
+        .prepare('UPDATE uploads SET stage_dev = ?, stage_ino = ?, updated_at = ? WHERE id = ?')
+        .run(st.dev, st.ino, isoFrom(now), row.id);
+      // The new name is durable before READY is answered: a create that returns
+      // 201 and loses its stage in a power cut would be a promise the disk
+      // cannot keep.
+      await fsyncDir(stageDir);
+    } catch (err) {
+      await closeQuietly(fh);
+      // Only a stage this call actually created is this call's to unlink: an
+      // `open` that never succeeded has no name of ours to remove.
+      if (created) await unlink(stage).catch(() => undefined);
+      this.#db.prepare('DELETE FROM uploads WHERE id = ?').run(row.id);
+      throw err;
+    }
+    await closeQuietly(fh);
+
+    return { view: this.#view(row, true, null), created: true };
   }
 
   /**
@@ -571,41 +714,104 @@ export class UploadsService {
                             chunk_bytes, state, recovery, created_at, updated_at, expires_at)
        VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'open', NULL, ?, ?, ?)`,
     );
+    // What this project still has reserved: its live jobs, plus any terminal
+    // job whose stage file survived its cleanup — those bytes are really still
+    // on the volume — plus `.part` files in the staging directory that no row
+    // accounts for at all. A budget that ignored retained evidence would admit
+    // jobs the disk cannot hold.
     const project = this.#db.prepare(
       `SELECT COUNT(*) AS c, COALESCE(SUM(bytes), 0) AS b FROM uploads
-        WHERE project_uuid = ? AND state IN ('open', 'finalizing')`,
+        WHERE project_uuid = ?
+          AND (state IN ('open', 'finalizing')
+               OR (state IN ('committed', 'aborted', 'expired') AND stage_ino IS NOT NULL))`,
     );
     const global = this.#db.prepare(
       `SELECT COUNT(*) AS c, COALESCE(SUM(bytes), 0) AS b FROM uploads
-        WHERE state IN ('open', 'finalizing')`,
+        WHERE state IN ('open', 'finalizing')
+           OR (state IN ('committed', 'aborted', 'expired') AND stage_ino IS NOT NULL)`,
     );
     const readBack = this.#db.prepare('SELECT * FROM uploads WHERE id = ?');
 
     return this.#db.transaction((): UploadRow => {
       const p = project.get(input.projectUuid) as { c: number; b: number };
       const g = global.get() as { c: number; b: number };
-      if (p.c >= MAX_OPEN_PER_PROJECT) throw new UploadError('conflict');
-      if (g.c >= MAX_OPEN_GLOBAL) throw new UploadError('conflict');
-      if (p.b + input.bytes > RESERVED_BYTES_PER_PROJECT * this.#maxBytes) {
+      const orphans = this.#orphanStages(input.projectUuid);
+      if (p.c + orphans.count >= MAX_OPEN_PER_PROJECT) throw new UploadError('conflict');
+      if (g.c + orphans.count >= MAX_OPEN_GLOBAL) throw new UploadError('conflict');
+      if (p.b + orphans.bytes + input.bytes > RESERVED_BYTES_PER_PROJECT * this.#maxBytes) {
         throw new UploadError('conflict');
       }
-      if (g.b + input.bytes > RESERVED_BYTES_GLOBAL * this.#maxBytes) {
+      if (g.b + orphans.bytes + input.bytes > RESERVED_BYTES_GLOBAL * this.#maxBytes) {
         throw new UploadError('conflict');
       }
-      insert.run(
-        id,
-        input.projectUuid,
-        input.sessionId,
-        input.requestId,
-        relative,
-        input.bytes,
-        this.#chunkBytes,
-        isoFrom(nowMs),
-        isoFrom(nowMs),
-        expiresAt,
-      );
+      try {
+        insert.run(
+          id,
+          input.projectUuid,
+          input.sessionId,
+          input.requestId,
+          relative,
+          input.bytes,
+          this.#chunkBytes,
+          isoFrom(nowMs),
+          isoFrom(nowMs),
+          expiresAt,
+        );
+      } catch (err) {
+        // A constraint the keyed admission above did not prevent (a duplicated
+        // request id in flight, a foreign UNIQUE) is a bounded, retryable
+        // refusal — never the raw SQLite message the route would turn into a
+        // 507 the client cannot act on.
+        if (typeof err === 'object' && err !== null && 'code' in err) {
+          const code: unknown = (err as { code: unknown }).code;
+          if (typeof code === 'string' && code.startsWith('SQLITE_CONSTRAINT')) {
+            throw new UploadError('conflict');
+          }
+        }
+        throw err;
+      }
       return readBack.get(id) as UploadRow;
     })();
+  }
+
+  /**
+   * `.part` files in this project's staging directory that no journal row
+   * accounts for, counted synchronously because {@link #reserve} must see them
+   * inside its own transaction. Synchronous because better-sqlite3 is: an
+   * `await` between reading the budget and writing the row is exactly the gap
+   * the transaction exists to close.
+   */
+  #orphanStages(projectUuid: string): { count: number; bytes: number } {
+    let dir: string;
+    try {
+      dir = this.#store.uploadStageDir(projectUuid);
+    } catch {
+      return { count: 0, bytes: 0 };
+    }
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return { count: 0, bytes: 0 };
+    }
+    let count = 0;
+    let bytes = 0;
+    for (const name of names) {
+      if (!name.endsWith('.part')) continue;
+      const uploadId = name.slice(0, -'.part'.length);
+      if (!UploadsService.isValidId(uploadId)) continue;
+      const row = this.#db.prepare('SELECT 1 FROM uploads WHERE id = ?').get(uploadId);
+      if (row !== undefined) continue;
+      try {
+        const st = lstatSync(join(dir, name));
+        if (!st.isFile()) continue;
+        bytes += st.size;
+      } catch {
+        continue;
+      }
+      count += 1;
+    }
+    return { count, bytes };
   }
 
   // ── 3 · status ──────────────────────────────────────────────────────────────
@@ -613,9 +819,71 @@ export class UploadsService {
   async status(input: { projectUuid: string; sessionId: number; uploadId: string }): Promise<UploadView> {
     return guard(async () => {
       const row = this.#require(input.projectUuid, input.sessionId, input.uploadId);
-      const { row: reconciled, etag } = await this.reconcile(row);
+      // A status that arrives while this process is mid-operation on the upload
+      // answers from the journal alone: reconciling against a staging file that
+      // an append is writing would be a race dressed up as a read. The one
+      // thing it may still claim is a commit whose cleanup is already proven —
+      // `stage_ino` cleared means the staging link is gone.
+      if (this.#busy.has(input.uploadId)) {
+        const etag = row.state === 'committed' && row.etag !== null && row.stage_ino === null ? row.etag : null;
+        return this.#view(row, false, etag);
+      }
+      const aged = await this.#expireIfDue(row);
+      const { row: reconciled, etag } = await this.reconcile(aged);
       return this.#view(reconciled, false, etag);
     });
+  }
+
+  /**
+   * The refusal bound for the *next* chunk, judged before any body byte is
+   * read: what this upload may still accept, or `null` when the question does
+   * not apply and the ordinary state machine should answer instead — the job
+   * is no longer `open`, the offset is a forward gap (a `conflict`), or the
+   * offset replays an acknowledged chunk (whose exact length the ledger
+   * answers, not a bound).
+   *
+   * Deliberately not session-scoped: the route asks this during its earliest
+   * admission hook, before the session preHandler has run, and the answer is
+   * only ever used to refuse a body early — never to reveal a byte, a path or
+   * a journal value. Ownership is still enforced by `appendChunk` itself,
+   * whose `#require` filters on `(id, project, session)` exactly as before.
+   */
+  chunkAdmission(input: {
+    projectUuid: string;
+    uploadId: string;
+    /** `?offset=`, as the route parsed it; `null` when absent or malformed. */
+    offset?: number | null;
+  }): { allowed: number | null } {
+    if (!UploadsService.isValidId(input.uploadId)) throw new UploadError('not_found');
+    const row = this.#db
+      .prepare('SELECT state, bytes, received FROM uploads WHERE id = ? AND project_uuid = ?')
+      .get(input.uploadId, input.projectUuid) as { state: UploadState; bytes: number; received: number } | undefined;
+    if (row === undefined) throw new UploadError('not_found');
+    if (row.state !== 'open') return { allowed: null };
+    if (input.offset !== null && input.offset !== undefined) {
+      // A replay is answered from the ledger by exact length, and a gap is a
+      // `conflict` the append decides — neither is a "remaining allowance"
+      // question, so neither is answered here.
+      if (input.offset < row.received) return { allowed: null };
+      if (input.offset > row.received) return { allowed: null };
+    }
+    return { allowed: Math.min(this.#chunkBytes, Math.max(0, row.bytes - row.received)) };
+  }
+
+  /**
+   * Foreground TTL. An open job whose deadline has passed is retired by the
+   * first operation that touches it — not only by the periodic sweep, which is
+   * best-effort housekeeping and may not have run for hours. Expiry never
+   * refreshes the deadline it expired on, and the stage unlink is decided on
+   * the recorded inode like every other unlink.
+   */
+  async #expireIfDue(row: UploadRow): Promise<UploadRow> {
+    if (row.state !== 'open') return row;
+    if (row.expires_at > isoFrom(this.#clock.now())) return row;
+    const terminal = isoFrom(this.#clock.now());
+    const closed = this.#setState(row, 'expired', terminal);
+    await this.#reclaimStage(closed);
+    return closed;
   }
 
   /**
@@ -625,26 +893,36 @@ export class UploadsService {
    * The proof that a destination belongs to this journal is the device+inode
    * pair recorded at the finalize intent: `link(2)` gives the destination the
    * *same* inode as the staging file, so an equality of the two numbers is a
-   * statement about identity, not about appearance. A hash is never used here,
-   * because equal bytes at the destination prove nothing about which file put
-   * them there.
+   * statement about identity, not about appearance. A hash is never used to
+   * *establish* ownership — equal bytes at the destination prove nothing about
+   * which file put them there — but once identity is established the hash is
+   * what proves the bytes are still the bytes the intent promised.
    *
-   * Four answers, and the difference between them is the whole recovery
+   * Five answers, and the difference between them is the whole recovery
    * protocol:
    *
-   * - **not committed** — no destination exists. The exclusive link never
-   *   happened, so the upload goes back to `open` and can be finalized again.
-   *   Safe precisely because there is nothing at the destination to protect.
-   * - **committed** — a destination exists carrying the recorded inode. The
-   *   commit result is written exactly once and the owned staging link retired.
+   * - **not committed** — no destination exists and the retained staging
+   *   anchor is still the recorded inode. The exclusive link never happened, so
+   *   the upload goes back to `open` and can be finalized again. Safe precisely
+   *   because there is nothing at the destination to protect.
+   * - **committed** — a destination exists carrying the recorded inode, the
+   *   staging anchor is intact, and the destination still holds the exact
+   *   bytes the intent promised. The commit result is written exactly once and
+   *   the owned staging link retired.
    * - **cleanup pending** — committed, but the staging link is still there, so
    *   the destination has two names and a download would refuse it. The unlink
    *   is retried here; until it succeeds no `etag` is reported.
    * - **unknown** — the destination is missing *and* the stage is missing or no
    *   longer the inode this journal recorded, or the destination is some other
-   *   file entirely. Nothing is deleted and nothing is claimed: `recovery` is
-   *   set to `unknown`, the evidence stays on disk, and every route that would
-   *   advance the state machine refuses from then on.
+   *   file entirely, or it carried equal words but not the promised bytes, or
+   *   the stage anchor was already unlinked. Nothing is deleted and nothing is
+   *   claimed: `recovery` is set to `unknown`, the evidence stays on disk, and
+   *   every route that would advance the state machine refuses from then on.
+   * - **unreachable** — the staging directory itself cannot be inspected for
+   *   this one project (a file where a directory should be, an unreadable
+   *   volume). Same refusal as `unknown`, but raised per row so one project's
+   *   broken staging cannot stop boot recovery of every other project's
+   *   interrupted finalize.
    */
   async reconcile(row: UploadRow): Promise<Reconciled> {
     if (row.state === 'committed') return this.#finishCleanup(row);
@@ -661,36 +939,65 @@ export class UploadsService {
       return { row: this.#quarantine(row, 'target_unresolvable'), etag: null };
     }
 
-    const stage = await this.#stagePath(row);
+    let stage: string;
+    try {
+      stage = await this.#stagePath(row);
+    } catch {
+      return { row: this.#quarantine(row, 'stage_unreachable'), etag: null };
+    }
     const stageStat = await lstatOrNull(stage);
     const destStat = await lstatOrNull(target);
 
     if (destStat === null) {
-      if (
-        stageStat !== null &&
-        row.stage_dev !== null &&
-        row.stage_ino !== null &&
-        stageStat.dev === row.stage_dev &&
-        stageStat.ino === row.stage_ino
-      ) {
+      if (this.#isTrustedStage(row, stageStat)) {
         return { row: this.#setState(row, 'open', null), etag: null };
       }
       return { row: this.#quarantine(row, 'link_never_landed'), etag: null };
     }
 
-    if (
-      row.stage_dev === null ||
-      row.stage_ino === null ||
-      row.expect_sha256 === null ||
-      destStat.dev !== row.stage_dev ||
-      destStat.ino !== row.stage_ino
-    ) {
+    // The destination exists. Committing it needs *both* halves of the proof:
+    // the retained staging anchor — this journal's own file, still the recorded
+    // inode — and a destination that carries that inode and still holds
+    // exactly the bytes the intent promised, with no third name anywhere on
+    // the inode. A missing anchor, a foreign identity, hostile bytes or an
+    // extra link is an outcome nobody can prove, and an unprovable outcome
+    // stays quarantined with its evidence instead of being adopted.
+    if (!this.#isTrustedStage(row, stageStat)) {
+      return { row: this.#quarantine(row, 'stage_anchor_untrusted'), etag: null };
+    }
+    if (destStat.dev !== row.stage_dev || destStat.ino !== row.stage_ino) {
       return { row: this.#quarantine(row, 'destination_not_ours'), etag: null };
+    }
+    if (!(await this.#provenDestination(row, target, destStat))) {
+      return { row: this.#quarantine(row, 'destination_content_unproven'), etag: null };
     }
 
     this.#commitResult(row);
     const committed = this.#require(row.project_uuid, row.session_id, row.id);
     return this.#finishCleanup(committed);
+  }
+
+  /** The staging file is the file this journal recorded: same inode, regular, alone. */
+  #isTrustedStage(row: UploadRow, stageStat: Stats | null): boolean {
+    if (stageStat === null || row.stage_dev === null || row.stage_ino === null) return false;
+    if (!stageStat.isFile()) return false;
+    return stageStat.dev === row.stage_dev && stageStat.ino === row.stage_ino;
+  }
+
+  /**
+   * The destination still holds what the intent promised: a regular file on the
+   * recorded inode, exactly `expect_bytes` long, with the stage as its only
+   * other name (`nlink === 2` — stage plus destination, nothing else), hashing
+   * to the recorded whole-file digest. Identity was proved by the caller; this
+   * is the content half, read through `O_NOFOLLOW` and bounded by the declared
+   * size the intent already fixed.
+   */
+  async #provenDestination(row: UploadRow, target: string, destStat: Stats): Promise<boolean> {
+    if (row.expect_bytes === null || row.expect_sha256 === null) return false;
+    if (!destStat.isFile()) return false;
+    if (destStat.size !== row.expect_bytes) return false;
+    if (destStat.nlink !== 2) return false;
+    return (await this.#hashRegion(target, 0, row.expect_bytes)) === row.expect_sha256;
   }
 
   // ── Row helpers ─────────────────────────────────────────────────────────────
@@ -796,10 +1103,25 @@ export class UploadsService {
 
     const stage = await this.#stagePath(row);
     const stageStat = await lstatOrNull(stage);
-    if (stageStat === null) return { row, etag: row.etag };
+    if (stageStat === null) {
+      this.#clearStageMarker(row);
+      return { row: this.#reload(row.id), etag: row.etag };
+    }
     if (stageStat.dev !== row.stage_dev || stageStat.ino !== row.stage_ino) {
       this.#log({
         message: 'committed upload kept a staging file it does not own',
+        uploadId: row.id,
+        projectUuid: row.project_uuid,
+      });
+      return { row, etag: null };
+    }
+    if (stageStat.nlink > 2) {
+      // Stage plus destination is two names for one inode. A third means the
+      // promoted file is aliased somewhere this journal does not know about,
+      // and the download route would refuse it — so no `etag` is claimed for a
+      // commit whose cleanliness cannot be proven.
+      this.#log({
+        message: 'committed upload kept a staging file with an unexpected extra link',
         uploadId: row.id,
         projectUuid: row.project_uuid,
       });
@@ -817,7 +1139,65 @@ export class UploadsService {
       });
       return { row, etag: null };
     }
-    return { row, etag: row.etag };
+    this.#clearStageMarker(row);
+    return { row: this.#reload(row.id), etag: row.etag };
+  }
+
+  /**
+   * The retained-storage marker: `stage_dev`/`stage_ino` on a terminal row say
+   * "this job's bytes may still be on the volume". Clearing it is what releases
+   * the quota charge, and it happens only after a verified unlink of the inode
+   * this journal recorded — or after the staging name is found already gone.
+   */
+  #clearStageMarker(row: UploadRow): void {
+    this.#db
+      .prepare('UPDATE uploads SET stage_dev = NULL, stage_ino = NULL, updated_at = ? WHERE id = ?')
+      .run(isoFrom(this.#clock.now()), row.id);
+  }
+
+  /**
+   * Retires a terminal (expired | aborted) row's staging bytes: decided on the
+   * recorded inode, retried by the sweep, and clearing the retained-storage
+   * marker only once the name is really gone. Returns whether the evidence was
+   * cleaned, so the sweep can count what it reclaimed.
+   */
+  async #reclaimStage(row: UploadRow): Promise<boolean> {
+    if (row.stage_dev === null || row.stage_ino === null) return false;
+    let stage: string;
+    try {
+      stage = await this.#stagePath(row);
+    } catch {
+      return false;
+    }
+    const st = await lstatOrNull(stage);
+    if (st === null) {
+      this.#clearStageMarker(row);
+      return true;
+    }
+    if (st.dev !== row.stage_dev || st.ino !== row.stage_ino) {
+      // Somebody else's file sits on our staging name: it is not ours to
+      // unlink, and the charge stays exactly as conservative as the evidence.
+      this.#log({
+        message: 'terminal upload kept a staging file it does not own',
+        uploadId: row.id,
+        projectUuid: row.project_uuid,
+      });
+      return false;
+    }
+    try {
+      await unlink(stage);
+      await fsyncDir(await this.#stageDir(row.project_uuid));
+    } catch (err) {
+      this.#log({
+        message: 'terminal upload staging cleanup failed',
+        uploadId: row.id,
+        projectUuid: row.project_uuid,
+        errno: errnoOf(err) ?? 'unknown',
+      });
+      return false;
+    }
+    this.#clearStageMarker(row);
+    return true;
   }
 
   // ── 2 · append a chunk ─────────────────────────────────────────────────────
@@ -839,21 +1219,20 @@ export class UploadsService {
   /**
    * Reads a stream into one buffer, stopping one byte past `limit` and reporting
    * that it did. Bounded by construction: the caller's `limit` is the ceiling, so
-   * a hostile body can never make this allocate more than `limit + 1` bytes.
+   * a hostile body can never make this retain more than `limit + 1` bytes.
+   *
+   * Event-based rather than `for await`: the overflow path *pauses* the source
+   * (never destroys it — the socket may still carry bytes that belong to the
+   * connection, not to this upload), and a source that dies mid-body rejects so
+   * the caller fails closed instead of mistaking a truncated body for a short
+   * one. The `error` listener stays attached after settling, because a stream
+   * that emits `error` with no listener takes the process down.
    */
   async #readChunk(
     source: NodeJS.ReadableStream,
     limit: number,
   ): Promise<{ bytes: Buffer; over: boolean }> {
-    const parts: Buffer[] = [];
-    let total = 0;
-    for await (const piece of source) {
-      const buf = Buffer.isBuffer(piece) ? piece : Buffer.from(piece as string);
-      parts.push(buf);
-      total += buf.length;
-      if (total > limit) return { bytes: Buffer.concat(parts, total), over: true };
-    }
-    return { bytes: Buffer.concat(parts, total), over: false };
+    return readBoundedChunk(source, limit);
   }
 
   /**
@@ -944,6 +1323,11 @@ export class UploadsService {
       if (st.dev !== row.stage_dev || st.ino !== row.stage_ino) {
         throw new UploadError('io_failed');
       }
+      // A private staging file has exactly one name. A second name — however it
+      // was planted — means every byte written here is also written through
+      // somebody else's path, so the append is refused rather than becoming a
+      // write-through primitive.
+      if (st.nlink !== 1) throw new UploadError('io_failed');
       if (st.size > row.received) await fh.truncate(row.received);
       if (st.size < row.received) throw new UploadError('io_failed');
       let off = 0;
@@ -992,7 +1376,7 @@ export class UploadsService {
         const declared = this.#declaredLength(input.declaredLength);
         if (declared !== null && declared > this.#chunkBytes) throw new UploadError('too_large');
 
-        const row = this.#require(input.projectUuid, input.sessionId, input.uploadId);
+        const row = await this.#expireIfDue(this.#require(input.projectUuid, input.sessionId, input.uploadId));
         if (row.recovery === 'unknown') throw new UploadError('conflict');
         if (row.state === 'committed') throw new UploadError('conflict');
         if (row.state === 'finalizing') throw new UploadError('conflict');
@@ -1002,7 +1386,16 @@ export class UploadsService {
         }
         if (input.offset > row.bytes) throw new UploadError('bad_request');
 
+        // The offset is either *behind* the acknowledged prefix — answered as a
+        // replay of exactly the chunk that boundary holds — or *at* it. An
+        // offset ahead of `received` is a gap: a complete, correctly hashed
+        // body claiming a later start would silently skip bytes the journal
+        // never saw, so it is refused before the body is read or anything
+        // moves. (The offset equality holds because the single-flight guard
+        // serialises every operation on this upload: `received` cannot change
+        // between this line and the append.)
         if (input.offset < row.received) return this.#verifyReplay(row, input);
+        if (input.offset > row.received) throw new UploadError('conflict');
         return this.#append(row, input, declared);
       }),
     );
@@ -1024,6 +1417,11 @@ export class UploadsService {
     if (st === null || !st.isFile()) throw new UploadError('io_failed');
     if (row.stage_dev === null || row.stage_ino === null) throw new UploadError('io_failed');
     if (st.dev !== row.stage_dev || st.ino !== row.stage_ino) throw new UploadError('conflict');
+    // Promotion requires a *private* stage: one name, ours. A second name means
+    // the bytes about to be linked into the workspace are also reachable
+    // through a path nobody audited, and the promoted file would be aliased
+    // from outside the workspace the moment the link lands.
+    if (st.nlink !== 1) throw new UploadError('io_failed');
     if (st.size !== row.bytes) throw new UploadError('conflict');
 
     const chunks = this.#chunks(row.id);
@@ -1081,7 +1479,7 @@ export class UploadsService {
   async finalize(input: FinalizeInput): Promise<FinalizeResult> {
     return this.#locked(input.uploadId, () =>
       guard(async () => {
-        let row = this.#require(input.projectUuid, input.sessionId, input.uploadId);
+        let row = await this.#expireIfDue(this.#require(input.projectUuid, input.sessionId, input.uploadId));
         if (row.recovery === 'unknown') throw new UploadError('conflict');
         if (row.state === 'aborted' || row.state === 'expired') throw new UploadError('not_found');
 
@@ -1130,6 +1528,19 @@ export class UploadsService {
         await this.#files.linkExclusive(stage, target.absolute);
         if (this.#failAfterLink) throw new UploadError('io_failed');
 
+        // The link is not the commit. Before the audit row and the etag are
+        // written, the destination is re-read: it must still carry the recorded
+        // inode, be exactly the promised size, still have the stage as its only
+        // other name and still hash to the promised digest. A destination
+        // altered in the window between the link and this line fails closed as
+        // `io_failed` — the row stays `finalizing` and reconciliation decides —
+        // rather than being committed and audited under bytes it no longer
+        // holds.
+        const linked = await lstatOrNull(target.absolute);
+        if (linked === null || !(await this.#provenDestination(this.#reload(row.id), target.absolute, linked))) {
+          throw new UploadError('io_failed');
+        }
+
         this.#commitResult(this.#reload(row.id));
         const committed = this.#reload(row.id);
         if (committed.state !== 'committed') throw new UploadError('io_failed');
@@ -1155,7 +1566,7 @@ export class UploadsService {
   async abort(input: AbortInput): Promise<UploadView> {
     return this.#locked(input.uploadId, () =>
       guard(async () => {
-        let row = this.#require(input.projectUuid, input.sessionId, input.uploadId);
+        let row = await this.#expireIfDue(this.#require(input.projectUuid, input.sessionId, input.uploadId));
         if (row.state === 'committed') throw new UploadError('conflict');
         if (row.recovery === 'unknown') throw new UploadError('conflict');
 
@@ -1172,23 +1583,10 @@ export class UploadsService {
 
         const terminal = isoFrom(this.#clock.now());
         const aborted = this.#setState(row, 'aborted', terminal);
-        const stage = await this.#stagePath(aborted);
-        const st = await lstatOrNull(stage);
-        if (st !== null) {
-          if (st.dev === aborted.stage_dev && st.ino === aborted.stage_ino) {
-            try {
-              await unlink(stage);
-              await fsyncDir(await this.#stageDir(aborted.project_uuid));
-            } catch (err) {
-              this.#log({
-                message: 'abort staging cleanup failed',
-                uploadId: aborted.id,
-                projectUuid: aborted.project_uuid,
-                errno: errnoOf(err) ?? 'unknown',
-              });
-            }
-          }
-        }
+        // Best effort, and retried by the sweep if the filesystem refuses it
+        // now: a terminal row whose bytes could not be unlinked keeps being
+        // charged against the project's reserved budget until they really go.
+        await this.#reclaimStage(aborted);
         return this.#view(aborted, false, null);
       }),
     );
@@ -1210,22 +1608,58 @@ export class UploadsService {
       .prepare("SELECT id FROM uploads WHERE state = 'finalizing'")
       .all() as Array<{ id: string }>;
     for (const { id } of rows) {
-      const row = this.#reload(id);
-      if (row.state !== 'finalizing') continue;
-      await this.#locked(row.id, async () => {
-        await this.reconcile(this.#reload(id));
-      });
+      try {
+        const row = this.#reload(id);
+        if (row.state !== 'finalizing') continue;
+        await this.#locked(row.id, async () => {
+          await this.reconcile(this.#reload(id));
+        });
+      } catch (err) {
+        // One row that cannot be reconciled — an unusable staging directory, a
+        // volume that vanished mid-inspection — fails *closed and alone*: it is
+        // quarantined with its evidence left on disk and boot recovery
+        // continues with the rows after it. A broken staging directory in one
+        // project is never a reason for the service to refuse to start.
+        this.#log({
+          message: 'upload recovery failed for one row',
+          uploadId: id,
+          errno: errnoOf(err) ?? 'unknown',
+        });
+        try {
+          this.#quarantine(this.#reload(id), 'reconcile_failed');
+        } catch {
+          // The row itself is unreadable; there is nothing left to quarantine.
+        }
+      }
     }
   }
 
   /**
    * One sweep pass: expire what the TTL outlived, reconcile any finalize that
-   * was interrupted, and reap terminal rows once — and only once — their stage
-   * file is gone. A `finalizing` row is never swept; it belongs to recovery.
+   * was interrupted, reclaim the retained staging bytes of terminal rows, and
+   * reap terminal rows once — and only once — their stage file is gone. A busy
+   * upload is skipped rather than refused (its own operation owns its state),
+   * and a row that throws fails closed on its own without aborting the pass.
    * Orphan stage files (a `.part` with no journal row) are counted, never
-   * deleted, because nothing here can prove who owns them.
+   * deleted, because nothing here can prove who owns them — but {@link
+   * #reserve} does charge them to the project that holds them.
    */
   async sweep(): Promise<SweepResult> {
+    // One sweep at a time: overlapping passes would double-count and race each
+    // other's unlinks. The caller that loses the race gets a zeroed result —
+    // the sweep is housekeeping, and the winning pass is doing its work.
+    if (this.#sweeping) {
+      return { expired: 0, reaped: 0, reconciled: 0, quarantined: 0, orphanStages: 0, reclaimedStages: 0 };
+    }
+    this.#sweeping = true;
+    try {
+      return await this.#sweepPass();
+    } finally {
+      this.#sweeping = false;
+    }
+  }
+
+  async #sweepPass(): Promise<SweepResult> {
     const now = this.#clock.now();
     const nowIso = isoFrom(now);
     let expired = 0;
@@ -1233,23 +1667,19 @@ export class UploadsService {
     let reconciled = 0;
     let quarantined = 0;
     let orphanStages = 0;
+    let reclaimedStages = 0;
 
     const open = this.#db
       .prepare("SELECT id FROM uploads WHERE state = 'open' AND expires_at <= ?")
       .all(nowIso) as Array<{ id: string }>;
     for (const { id } of open) {
-      await this.#locked(id, async () => {
+      await this.#tryLocked(id, async () => {
         const row = this.#reload(id);
         if (row.state !== 'open') return;
         if (row.expires_at > isoFrom(this.#clock.now())) return;
         const terminal = isoFrom(this.#clock.now());
         const closed = this.#setState(row, 'expired', terminal);
-        const stage = await this.#stagePath(closed);
-        const st = await lstatOrNull(stage);
-        if (st !== null && st.dev === closed.stage_dev && st.ino === closed.stage_ino) {
-          await unlink(stage).catch(() => undefined);
-          await fsyncDir(await this.#stageDir(closed.project_uuid)).catch(() => undefined);
-        }
+        await this.#reclaimStage(closed);
         expired += 1;
       });
     }
@@ -1258,7 +1688,7 @@ export class UploadsService {
       .prepare("SELECT id FROM uploads WHERE state = 'finalizing'")
       .all() as Array<{ id: string }>;
     for (const { id } of finalizing) {
-      await this.#locked(id, async () => {
+      await this.#tryLocked(id, async () => {
         const row = this.#reload(id);
         if (row.state !== 'finalizing') return;
         const before = row.recovery;
@@ -1268,13 +1698,33 @@ export class UploadsService {
       });
     }
 
+    // Terminal rows whose staging bytes outlived their cleanup: retry the
+    // owned unlink. Until it lands the row keeps its retained-storage marker
+    // and keeps being charged against the project's reserved budget — a
+    // terminal job's bytes are real bytes until they are provably gone.
+    const retained = this.#db
+      .prepare("SELECT id FROM uploads WHERE state IN ('committed','aborted','expired') AND stage_ino IS NOT NULL")
+      .all() as Array<{ id: string }>;
+    for (const { id } of retained) {
+      await this.#tryLocked(id, async () => {
+        const row = this.#reload(id);
+        if (row.stage_ino === null) return;
+        if (row.state === 'committed') {
+          await this.#finishCleanup(row);
+        } else {
+          await this.#reclaimStage(row);
+        }
+        if (this.#reload(id).stage_ino === null) reclaimedStages += 1;
+      });
+    }
+
     const terminal = this.#db
       .prepare(
         "SELECT id FROM uploads WHERE state IN ('committed','aborted','expired') AND terminal_at IS NOT NULL AND terminal_at <= ?",
       )
       .all(isoFrom(now - UPLOAD_RETENTION_MS)) as Array<{ id: string }>;
     for (const { id } of terminal) {
-      await this.#locked(id, async () => {
+      await this.#tryLocked(id, async () => {
         const row = this.#reload(id);
         if (row.state === 'finalizing' || row.state === 'open') return;
         const stage = await this.#stagePath(row);
@@ -1310,7 +1760,7 @@ export class UploadsService {
       }
     }
 
-    return { expired, reaped, reconciled, quarantined, orphanStages };
+    return { expired, reaped, reconciled, quarantined, orphanStages, reclaimedStages };
   }
 
   /** Stops the periodic sweep timer. State and staging are untouched. */
@@ -1350,4 +1800,3 @@ export interface AbortInput {
   readonly sessionId: number;
   readonly uploadId: string;
 }
-

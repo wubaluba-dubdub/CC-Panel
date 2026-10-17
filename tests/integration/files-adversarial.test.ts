@@ -15,8 +15,8 @@
  * bytes and both cells are asserted below.
  */
 import { STATUS_CODES } from 'node:http';
-import { randomBytes } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import type { Response as InjectResponse } from 'light-my-request';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -323,3 +323,56 @@ it('after the whole table: protected files byte-identical with unchanged mtimes,
     }
   }
 });
+
+// ── additive upload-security coverage (M2.3-P6b2f) ────────────────────────────
+
+it('an upload whose staging file became a hardlink to an outside file cannot write through it', async () => {
+  reset();
+  // Learn the advertised chunk ceiling, then open a two-chunk job so the stage
+  // already carries bytes when it gains a second name.
+  const probe = await call('POST', u('uploads'), {
+    payload: { path: 'probe.bin', bytes: 0, requestId: randomBytes(16).toString('base64url') },
+  });
+  expect(probe.statusCode, probe.body).toBe(201);
+  const { chunkBytes, uploadId: probeId } = probe.json() as { uploadId: string; chunkBytes: number };
+  expect(chunkBytes).toBeGreaterThan(16);
+  await call('POST', u(`uploads/${probeId}/abort`));
+
+  const opened = await call('POST', u('uploads'), {
+    payload: { path: 'stage-hardlink.bin', bytes: chunkBytes + 16, requestId: randomBytes(16).toString('base64url') },
+  });
+  expect(opened.statusCode, opened.body).toBe(201);
+  const { uploadId } = opened.json() as { uploadId: string; chunkBytes: number };
+  const stage = join(ctx.dataDir, 'projects', project.uuid, 'uploads', `${uploadId}.part`);
+  expect(existsSync(stage), 'the staging file was not created').toBe(true);
+
+  const firstBody = Buffer.alloc(chunkBytes, 0x41);
+  const first = await call('PUT', `${u('uploads')}/${uploadId}/chunk?offset=0`, {
+    payload: firstBody,
+    headers: { ...OCTET, 'x-upload-sha256': createHash('sha256').update(firstBody).digest('hex') },
+  });
+  expect(first.statusCode, first.body).toBe(200);
+
+  // Same inode, link count 2, recorded identity intact — but now also named outside.
+  const watched = join(outside, 'watched.txt');
+  rmSync(watched, { force: true });
+  linkSync(stage, watched);
+  const original = readFileSync(watched);
+  expect(original.length).toBe(chunkBytes);
+  try {
+    const payload = Buffer.alloc(16, 0x77);
+    const res = await call('PUT', `${u('uploads')}/${uploadId}/chunk?offset=${chunkBytes}`, {
+      payload,
+      headers: { ...OCTET, 'x-upload-sha256': createHash('sha256').update(payload).digest('hex') },
+    });
+    expectError(res, 507, 'io_failed');
+    const now = readFileSync(watched);
+    expect(now.equals(original), 'the outside file was written through the stage').toBe(true);
+    expect(now.length).toBe(original.length);
+    expect(existsSync(join(ws, 'stage-hardlink.bin')), 'nothing was promoted').toBe(false);
+  } finally {
+    // Retire the staging name only; whatever happened, the outside file is not ours to remove.
+    if (existsSync(stage)) unlinkSync(stage);
+    rmSync(watched, { force: true });
+  }
+}, 30_000);

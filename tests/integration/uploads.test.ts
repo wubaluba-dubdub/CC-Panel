@@ -301,10 +301,11 @@ describe('admission and framing edges', () => {
   it('a chunk claimed from a later offset does not leave a hole: refused, received unchanged', async () => {
     const body = Buffer.alloc(32, 0x45);
     const { uploadId } = (await create('gap.bin', body.length)).json() as { uploadId: string };
-    // Claim offset 16 while the server is still at 0 and send only 16 bytes: the
-    // server's allowance is measured from its own `received`, so this is an
-    // under-filled chunk, refused — nothing advances and no hole is left.
-    expectError(await chunk(uploadId, 16, body.subarray(0, 16)), 400, 'bad_request');
+    // Claim offset 16 while the server is still at 0: a forward gap is refused
+    // as the protocol conflict it is — the offset must equal the acknowledged
+    // prefix — before any byte of the body is read or counted. No hole is left
+    // and nothing advances.
+    expectError(await chunk(uploadId, 16, body.subarray(0, 16)), 409, 'conflict');
     expect(((await statusOf(uploadId)).json() as { received: number }).received).toBe(0);
     // The contiguous send from offset 0 still works and advances normally.
     expect((await chunk(uploadId, 0, body)).statusCode).toBe(200);
@@ -495,6 +496,232 @@ describe('the chunk route keeps P6b1’s early-413 flush-and-close', () => {
     // The journal is untouched: no status-0 swallowed, received still where it was.
     expect(((await statusOf(uploadId)).json() as { received: number }).received).toBe(8);
     expect(existsSync(join(ctx.dataDir, 'projects', project.uuid, 'workspace', 'early.bin'))).toBe(false);
+  });
+});
+
+/** A raw request whose body (and optional pipelined follow-on) we control byte by byte. */
+async function rawRequest(
+  origin: string,
+  parts: { head: string; payload?: string | Buffer; after?: string },
+  timeoutMs = 4000,
+): Promise<RawExchange> {
+  const target = new URL(origin);
+  const started = Date.now();
+  return await new Promise<RawExchange>((resolve) => {
+    const socket = connect(Number(target.port), target.hostname);
+    let raw = '';
+    let receivedMs: number | null = null;
+    let closed = false;
+    let settled = false;
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      const bytesWritten = socket.bytesWritten;
+      socket.destroy();
+      const status = /^HTTP\/1\.[01] (\d{3})/.exec(raw)?.[1];
+      resolve({
+        status: status === undefined ? 0 : Number(status),
+        responses: (raw.match(/HTTP\/1\.[01] \d{3}/g) ?? []).length,
+        raw,
+        body: bodyOf(raw),
+        receivedMs,
+        closed,
+        bytesWritten,
+      });
+    };
+    socket.on('connect', () => {
+      socket.write(parts.head);
+      if (parts.payload !== undefined) socket.write(parts.payload);
+      if (parts.after !== undefined) socket.write(parts.after);
+    });
+    socket.on('data', (c: Buffer) => {
+      raw += c.toString('latin1');
+      if (receivedMs === null) receivedMs = Date.now() - started;
+    });
+    socket.on('close', () => { closed = true; done(); });
+    socket.on('error', () => { closed = true; done(); });
+    const deadline = setTimeout(done, timeoutMs);
+  });
+}
+
+/** The head of a chunk PUT, with either a declared length or a chunked transfer. */
+function chunkHead(
+  origin: string,
+  uploadId: string,
+  offset: number,
+  framing: { contentLength?: string; chunked?: boolean },
+  digest: string,
+): string {
+  const target = new URL(origin);
+  const path = ctx.url(`/api/projects/${project.uuid}/uploads/${uploadId}/chunk?offset=${offset}`);
+  const body =
+    `PUT ${path} HTTP/1.1\r\n` +
+    `Host: ${target.host}\r\n` +
+    `Cookie: ${SESSION_COOKIE}=${account.cookie}; ${CSRF_COOKIE}=${rawCsrf()}\r\n` +
+    `${CSRF_HEADER}: ${rawCsrf()}\r\n` +
+    `Content-Type: application/octet-stream\r\n`;
+  const frame =
+    framing.chunked === true
+      ? `Transfer-Encoding: chunked\r\n`
+      : `Content-Length: ${framing.contentLength ?? '0'}\r\n`;
+  return body + frame + `x-upload-sha256: ${digest}\r\n\r\n`;
+}
+
+/** A pipelined follow-on: a mutation whose execution would be visible in the journal. */
+function abortHead(origin: string, uploadId: string): string {
+  const target = new URL(origin);
+  const path = ctx.url(`/api/projects/${project.uuid}/uploads/${uploadId}/abort`);
+  return (
+    `POST ${path} HTTP/1.1\r\n` +
+    `Host: ${target.host}\r\n` +
+    `Cookie: ${SESSION_COOKIE}=${account.cookie}; ${CSRF_COOKIE}=${rawCsrf()}\r\n` +
+    `${CSRF_HEADER}: ${rawCsrf()}\r\n` +
+    `Content-Length: 0\r\n\r\n`
+  );
+}
+
+/** `Transfer-Encoding: chunked` framing for `payload` — three counted chunks. */
+function chunked(payload: Buffer, size = 8): string {
+  let out = '';
+  for (let i = 0; i < payload.length; i += size) {
+    const part = payload.subarray(i, i + size);
+    out += `${part.length.toString(16)}\r\n`;
+    out += part.toString('latin1');
+    out += '\r\n';
+  }
+  return `${out}0\r\n\r\n`;
+}
+
+const journalOf = async (id: string): Promise<{ received: number; state: string }> =>
+  ((await statusOf(id)).json()) as { received: number; state: string };
+
+/**
+ * The same framed chunk, retried until the upload is no longer mid-operation.
+ *
+ * A request that arrives while this process is still unwinding an operation on
+ * the same upload is refused `409 conflict` by design (finding B: bounded
+ * single-flight, never an unbounded queue). A client that has just walked away
+ * from one connection and immediately opened another is exactly such a caller,
+ * and the server learns the first socket died only when the kernel tells it —
+ * so the refusal is transient and retryable, not a failure. Bounded by a
+ * deadline: a lock that never cleared would fail the test rather than hang it.
+ */
+async function chunkWhenSettled(
+  id: string,
+  offset: number,
+  body: Buffer,
+  deadlineMs = 4000,
+): Promise<InjectResponse> {
+  const until = Date.now() + deadlineMs;
+  for (;;) {
+    const res = await chunk(id, offset, body);
+    if (res.statusCode !== 409) return res;
+    expect(res.json(), 'a busy refusal is the closed-set conflict').toEqual({
+      error: STATUS_CODES[409],
+      code: 'conflict',
+    });
+    if (Date.now() >= until) return res;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe('the append offset must equal the acknowledged prefix, on the wire', () => {
+  it('refuses a complete correctly-hashed body claimed from a later offset with 409 and advances nothing', async () => {
+    const body = Buffer.alloc(32, 0x61);
+    const { uploadId } = (await create('wire-gap.bin', body.length)).json() as { uploadId: string };
+    const before = await journalOf(uploadId);
+
+    expectError(await chunk(uploadId, 16, body), 409, 'conflict');
+
+    const after = await journalOf(uploadId);
+    expect(after.received).toBe(before.received);
+    expect(after.state).toBe(before.state);
+    // The contiguous send still lands.
+    expect((await chunk(uploadId, 0, body)).statusCode).toBe(200);
+    expect((await journalOf(uploadId)).received).toBe(body.length);
+  });
+});
+
+describe('early rejection on the body-bearing chunk route, over a real socket', () => {
+  it('a declared length over the remaining allowance but under the ceiling is 413, closed, with no pipelined action', async () => {
+    const { uploadId, chunkBytes } = (await create('early-remain.bin', 16)).json() as { uploadId: string; chunkBytes: number };
+    const declared = 17; // > min(chunkBytes, 16) = 16, and far below the chunk ceiling
+    expect(declared).toBeLessThan(chunkBytes);
+    const origin = await listenLoopback(ctx.app);
+    const payload = Buffer.alloc(declared, 0x62);
+    const followOn = abortHead(origin, uploadId);
+
+    const ex = await rawRequest(origin, {
+      head: chunkHead(origin, uploadId, 0, { contentLength: String(declared) }, '0'.repeat(64)),
+      payload,
+      after: followOn,
+    });
+
+    expect(ex.status, ex.raw).toBe(413);
+    expect(JSON.parse(ex.body)).toEqual({ error: STATUS_CODES[413], code: 'too_large' });
+    expect(ex.raw.slice(0, ex.raw.indexOf('\r\n\r\n'))).toMatch(/^connection:\s*close$/im);
+    expect(ex.closed, 'the rejected connection was not closed safely').toBe(true);
+    // The unread body must never become a keep-alive/pipelined request.
+    expect(ex.responses, 'unread bytes were parsed as a second request').toBe(1);
+    expect((await journalOf(uploadId)).state, 'the pipelined follow-on executed').toBe('open');
+    expect((await journalOf(uploadId)).received).toBe(0);
+    expect(existsSync(join(ctx.dataDir, 'projects', project.uuid, 'workspace', 'early-remain.bin'))).toBe(false);
+  });
+
+  it('an unknown-length body that overruns the allowance answers a delivered 413 and changes nothing', async () => {
+    const { uploadId } = (await create('early-chunked.bin', 16)).json() as { uploadId: string };
+    const origin = await listenLoopback(ctx.app);
+    const body = Buffer.alloc(40, 0x63); // 40 bytes for an allowance of 16
+
+    const ex = await rawRequest(origin, {
+      head: chunkHead(origin, uploadId, 0, { chunked: true }, sha(body)),
+      payload: chunked(body),
+    });
+
+    expect(ex.status, ex.raw).toBe(413);
+    expect(JSON.parse(ex.body)).toEqual({ error: STATUS_CODES[413], code: 'too_large' });
+    expect(ex.responses, 'the rejected connection answered exactly once').toBe(1);
+    expect(ex.closed, 'the rejected connection was not closed safely').toBe(true);
+    expect(ex.receivedMs, ex.raw).not.toBeNull();
+    expect(ex.receivedMs as number).toBeLessThan(3000);
+
+    const journal = await journalOf(uploadId);
+    expect(journal.received).toBe(0);
+    expect(journal.state).toBe('open');
+    expect(existsSync(join(ctx.dataDir, 'projects', project.uuid, 'workspace', 'early-chunked.bin'))).toBe(false);
+    // The service is still healthy for the next, honest request.
+    expect((await statusOf(uploadId)).statusCode).toBe(200);
+  });
+
+  it('a client that walks away mid-body leaves the journal untouched and the server serving', async () => {
+    const { uploadId } = (await create('early-abort.bin', 64)).json() as { uploadId: string };
+    const origin = await listenLoopback(ctx.app);
+    const head = chunkHead(origin, uploadId, 0, { chunked: true }, '0'.repeat(64));
+    const target = new URL(origin);
+
+    await new Promise<void>((resolve) => {
+      const socket = connect(Number(target.port), target.hostname);
+      socket.on('connect', () => {
+        socket.write(head);
+        socket.write(`20\r\n${'a'.repeat(32)}\r\n`); // a third of the allowance, then gone
+        setTimeout(() => { socket.destroy(); resolve(); }, 50);
+      });
+      socket.on('error', () => resolve());
+    });
+
+    const journal = await journalOf(uploadId);
+    expect(journal.received).toBe(0);
+    expect(journal.state).toBe('open');
+    // One more request on the same server: nothing was left dangling. The
+    // abandoned read may still be unwinding when this arrives — the kernel
+    // tells the server the socket died on its own schedule — so the first
+    // attempt may be refused the by-design transient `409 conflict` and is
+    // retried until the upload is idle again. What must hold either way is
+    // that the walk-away advanced nothing and the honest chunk lands once.
+    const follow = await chunkWhenSettled(uploadId, 0, Buffer.alloc(64, 0x65));
+    expect(follow.statusCode, follow.body).toBe(200);
+    expect((await journalOf(uploadId)).received).toBe(64);
   });
 });
 
