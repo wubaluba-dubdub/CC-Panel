@@ -45,6 +45,7 @@ import { RUN_DIR, Watchdog } from './services/watchdog.service.js';
 import { ProjectStoreService } from './services/project-store.service.js';
 import { ProjectsRepository } from './services/projects.service.js';
 import { FilesService } from './services/files.service.js';
+import { UploadsService } from './services/uploads.service.js';
 import { readTelegramCredentials } from './services/telegram-config.js';
 import { TelegramTransport, type NotificationTransport } from './services/telegram.transport.js';
 import { seedAdminUser } from './services/user.service.js';
@@ -75,6 +76,16 @@ export const BODY_LIMIT_BYTES = 64 * 1024;
  * where a socket dribbles a byte a minute and holds a connection open for free.
  */
 export const REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * How often the chunked-upload sweep runs.
+ *
+ * A minute is far finer than the six-hour TTL it enforces and far coarser than
+ * any request: the sweep exists to free staging bytes an abandoned upload will
+ * never claim, and a minute of extra residency on an abandoned 2 GiB job is
+ * invisible next to the guarantee that a *live* upload is never swept.
+ */
+export const UPLOAD_SWEEP_MS = 60_000;
 
 /**
  * The default code for a status nobody annotated.
@@ -615,6 +626,34 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
     clock: runtime.clock,
   });
 
+  // The chunked-upload service (M2.3 P6b2), one instance for the five routes
+  // registered below. It shares the file service's containment rather than
+  // re-deriving it, and shares the one `Database` so its finalize is one
+  // transaction rather than a commit plus a hope.
+  const uploads = new UploadsService({
+    projects,
+    store: projectStore,
+    files,
+    audit: runtime.audit,
+    clock: runtime.clock,
+    uploadMaxBytes: env.PANEL_UPLOAD_MAX_BYTES,
+    log: (event) => {
+      if (!isTestEnv) app.log.info(event, event.message);
+    },
+  });
+
+  // Boot-time crash recovery, before the first request is served. Every surviving
+  // `finalizing` row is reconciled exactly once: a link that landed is committed, a
+  // destination that never appeared is reset to `open` so the client may finalize
+  // again, and anything unprovable is failed closed with `recovery='unknown'`. Runs
+  // after the boot guards, so a deployment that dies in `seedAdminUser` never
+  // touches a staging file it had no chance to finish using.
+  await uploads.reconcileAll();
+  // The periodic sweep: expire what the TTL outlived, reconcile interrupted
+  // finalizes, reap terminal rows once their stage is gone. Armed only outside the
+  // test environment, so a test's fake clock is the only thing that ages an upload.
+  if (!isTestEnv) uploads.startSweep(UPLOAD_SWEEP_MS);
+
   // Chain any audit row written before migration 008 existed, so `verify()` fails
   // only for tampering and not for history. No-op on every boot after the first.
   runtime.audit.initChain();
@@ -831,6 +870,7 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
     projectStore,
     projects,
     files,
+    uploads,
     uploadMaxBytes: env.PANEL_UPLOAD_MAX_BYTES,
     prefix: `/${basePath}`,
   });
@@ -902,6 +942,9 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
     // closed database and a deleted data directory for a minute after every test.
     metrics.stop();
     notify.stop();
+    // Disarms the upload sweep timer: a background pass would otherwise tick
+    // against a closed database and a deleted data directory after `close()`.
+    uploads.stop();
     // Disarms the timer **and** removes the run marker: `app.close()` is the panel's
     // own definition of going down deliberately, and the marker's absence at the next
     // boot is what says so. Every path that reaches a graceful shutdown goes through

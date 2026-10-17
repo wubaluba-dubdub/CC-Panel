@@ -255,6 +255,19 @@ describe('the code set is closed', () => {
       // exhaustive, or the code of the `HttpError` that carries it — a mapping, not a
       // declaration. It is the only place a service failure learns its status.
       'routes/files.ts',
+      // M2.3 P6b2. The chunked-upload protocol's own closed `UploadErrorCode` set, and
+      // the one table that maps it onto a status. Its literals overlap this enum on
+      // `not_found`, `too_large`, `io_failed`, `bad_request`, `conflict`, `exists` and
+      // `invalid_path` — the same answers in a second vocabulary, which
+      // `asUploadError` exists to translate rather than to forward. Not a second enum:
+      // in `services/uploads.service.ts` every literal is a key of a
+      // `Record<UploadErrorCode, …>` the compiler makes exhaustive, an errno name
+      // (`ENOSPC`, `EIO`, …) that is not a code, or a throw site; in
+      // `routes/uploads.ts` every literal is a key of the
+      // `Record<UploadErrorCode, Failure>` table or the code of the `HttpError` that
+      // carries it — a mapping, not a declaration.
+      'routes/uploads.ts',
+      'services/uploads.service.ts',
       // `contain-path.ts` throws `PathEscape('invalid_path')` for a path that never left
       // the workstation — its own vocabulary, which P3 deliberately maps onto a code of
       // that name rather than inventing a second one for the same refusal.

@@ -15,6 +15,7 @@
  * bytes and both cells are asserted below.
  */
 import { STATUS_CODES } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import type { Response as InjectResponse } from 'light-my-request';
@@ -31,8 +32,8 @@ import {
 const TEXT = { 'content-type': 'text/plain; charset=utf-8' };
 const OCTET = { 'content-type': 'application/octet-stream' };
 
-type Slot = 'list' | 'read' | 'download' | 'save' | 'upload' | 'mkdir' | 'renameFrom' | 'renameTo' | 'remove';
-const SLOTS: Slot[] = ['list', 'read', 'download', 'save', 'upload', 'mkdir', 'renameFrom', 'renameTo', 'remove'];
+type Slot = 'list' | 'read' | 'download' | 'save' | 'upload' | 'mkdir' | 'renameFrom' | 'renameTo' | 'createUpload' | 'remove';
+const SLOTS: Slot[] = ['list', 'read', 'download', 'save', 'upload', 'mkdir', 'renameFrom', 'renameTo', 'createUpload', 'remove'];
 /** `[status, code]`; a `code` of '' is a success (status asserted, body checked for shape); status 0 is excluded. */
 type Cell = readonly [number, string];
 type RowExp = Record<Slot, Cell>;
@@ -46,6 +47,7 @@ const all = (status: number, code: string): RowExp => ({
   mkdir: [status, code],
   renameFrom: [status, code],
   renameTo: [status, code],
+  createUpload: [status, code],
   remove: [status, code],
 });
 
@@ -53,7 +55,7 @@ const SYNTAX = all(400, 'invalid_path'); // refused before any filesystem call
 const SYMLINK = all(403, 'symlink_refused'); // the walk refuses every symlink, any intent
 const MISSING = all(404, 'not_found');
 const ROOT: RowExp = { ...all(400, 'invalid_path'), list: [200, ''] }; // root: listed, never written
-const CREATES: RowExp = { ...MISSING, upload: [0, ''], mkdir: [0, ''], renameTo: [0, ''] }; // 6 cells -> test #2
+const CREATES: RowExp = { ...MISSING, upload: [0, ''], mkdir: [0, ''], renameTo: [0, ''], createUpload: [0, ''] }; // 8 cells -> test #2
 const HARDLINK: RowExp = {
   list: [409, 'not_a_directory'],
   read: [403, 'path_refused'], // nlink > 1 on the O_NOFOLLOW fd: refused before a byte is read
@@ -63,6 +65,7 @@ const HARDLINK: RowExp = {
   mkdir: [409, 'exists'],
   renameFrom: [200, ''], // moves the link only; panel.db's entry is untouched
   renameTo: [409, 'exists'],
+  createUpload: [409, 'exists'], // uploadTarget reports the occupied target before a row is reserved
   remove: [204, ''], // unlinks the link only
 };
 
@@ -191,6 +194,12 @@ function probe(slot: Slot, row: Row): Promise<InjectResponse> {
       return call('POST', u('files/rename'), { payload: { from: row.seen, to: 'moved-dest.txt' } });
     case 'renameTo':
       return call('POST', u('files/rename'), { payload: { from: 'src.txt', to: row.seen } });
+    case 'createUpload':
+      // The chunked-upload create (M2.3 P6b2): same containment as every other
+      // path-taking route, judged on `row.seen` before a journal row is reserved.
+      return call('POST', u('uploads'), {
+        payload: { path: row.seen, bytes: 1, requestId: randomBytes(16).toString('base64url') },
+      });
     case 'remove':
       return call('DELETE', u('file', q));
   }
@@ -252,7 +261,7 @@ it(
 );
 
 it(
-  'the six excluded creation pairs: ~ and the literal %2e%2e%2f name are created, contained',
+  'the excluded creation pairs: ~ and the literal %2e%2e%2f name are created, contained',
   async () => {
     for (const row of ROWS.filter((r) => r.exp.upload[0] === 0)) {
       reset();
@@ -278,14 +287,29 @@ it(
       expect(res.body).toBe('');
       expect(readFileSync(join(ws, row.seen), 'utf8')).toBe('source');
       expect(inside(row.seen)).toBe(true);
+
+      // The chunked-upload create: opens a journal row and stages bytes *outside*
+      // the workspace, so — unlike the three writes above — it creates no visible
+      // file at `row.seen` until a finalize links it in. Aborting retires the row
+      // and its staging file, leaving the workspace manifest exactly as it was.
+      reset();
+      res = await probe('createUpload', row);
+      bodies.push(res.body);
+      expect(res.statusCode, res.body).toBe(201);
+      const created = res.json() as { uploadId: string };
+      expect(typeof created.uploadId).toBe('string');
+      expect(existsSync(join(ws, row.seen)), `${row.name} staged inside the workspace`).toBe(false);
+      const aborted = await call('POST', u(`uploads/${created.uploadId}/abort`));
+      expect(aborted.statusCode, aborted.body).toBe(200);
     }
   },
   30_000,
 );
 
 it('after the whole table: protected files byte-identical with unchanged mtimes, unseen by every body', () => {
-  // 28 rows * 9 slots - 6 excluded cells (the creation pairs) + the 6 creation pairs: nothing skipped itself.
-  expect(bodies.length, 'the table did not run every cell').toBe(252);
+  // 28 rows * 10 slots = 280 cells. Test #1 skips the 8 excluded cells (the four
+  // creation slots on the two creation rows); test #2 runs exactly those 8. Nothing skipped itself.
+  expect(bodies.length, 'the table did not run every cell').toBe(280);
   const files = { panel: panelDb, settings, sentinel };
   for (const key of ['panel', 'settings', 'sentinel'] as const) {
     const now = snap(files[key]);

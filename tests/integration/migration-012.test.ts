@@ -529,17 +529,18 @@ describe('M2.2 — migration file integrity', () => {
       '010_watchdog.sql',
       '011_locale_and_clear_window.sql',
       '012_projects.sql',
+      '013_uploads.sql',
     ]);
   });
 
   it('migration versions are contiguous with no duplicates', () => {
-    db = runMigrationsThrough(12);
+    db = runMigrationsThrough(13);
     const versions = db
       .prepare('SELECT version FROM schema_migrations ORDER BY version')
       .all()
       .map((r) => (r as { version: number }).version);
 
-    expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
   });
 });
 

@@ -880,7 +880,12 @@ describe('the eight file routes', () => {
       '                │   └── s (GET, HEAD, PUT)\n' +
       '                │       ├── /mkdir (POST)\n' +
       '                │       └── /rename (POST)\n' +
-      '                └── /download (GET, HEAD)\n',
+      '                ├── /download (GET, HEAD)\n' +
+      '                └── /uploads (POST)\n' +
+      '                    └── /:uploadId (GET, HEAD)\n' +
+      '                        ├── /chunk (PUT)\n' +
+      '                        ├── /finalize (POST)\n' +
+      '                        └── /abort (POST)\n',
     );
   });
 });

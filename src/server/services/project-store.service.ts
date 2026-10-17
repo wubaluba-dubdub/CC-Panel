@@ -307,6 +307,32 @@ export class ProjectStoreService {
     return join(this.projectDir(uuid), 'workspace');
   }
 
+  /**
+   * The trusted staging directory for chunked-upload parts — a **sibling of
+   * `workspace/`, never inside it** (M2.3 P6b2).
+   *
+   * Sibling rather than descendant for three reasons that are all load-bearing.
+   * A part file under `workspace/` would be listed by the file browser and
+   * reachable through every path-taking route, which would leak an in-progress
+   * upload into the very API it is heading for. Staying inside the project
+   * directory keeps it on the same filesystem as the workspace, which is what
+   * makes the finalize `link(2)` an atomic same-volume operation rather than an
+   * `EXDEV` failure. And because it lives under the project directory, a project
+   * delete removes its staged bytes with it instead of stranding them.
+   *
+   * The uuid is validated as canonical here rather than trusted: this function
+   * joins it into a path, and `assertUuidSegment` (the weaker check
+   * {@link ProjectStoreService.projectDir} uses) does not reject every
+   * non-canonical spelling. An upload id never reaches this function either — it
+   * is appended by the caller after its own canonical validation.
+   */
+  uploadStageDir(uuid: string): string {
+    if (!CANONICAL_UUID.test(uuid)) {
+      throw new Error('upload staging requires a canonical project uuid');
+    }
+    return join(this.projectDir(uuid), 'uploads');
+  }
+
   claudeHomeDir(uuid: string): string {
     return join(this.projectDir(uuid), 'claude-home');
   }

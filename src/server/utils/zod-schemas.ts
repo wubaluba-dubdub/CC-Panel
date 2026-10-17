@@ -154,6 +154,45 @@ export const fileRenameBody = z
   .strict();
 
 /**
+ * The `POST /api/projects/:uuid/uploads` body — the chunked protocol's preflight.
+ *
+ * ── Why `requestId` is a pattern and not "a string" ─────────────────────────
+ *
+ * It is the create idempotency key, generated per browser `File` job and sent
+ * back on a retry. It is **not** a path, a name or anything else that will ever
+ * be joined into a filename or a query, and the schema says so structurally:
+ * `[\w-]` cannot contain a separator, a dot, a NUL or a space, and the length
+ * bound keeps it out of the "unbounded opaque blob" class. Bounded and canonical
+ * means a retry either matches a stored key exactly or is a new key — it can
+ * never half-match, and it can never smuggle a traversal into a table that is
+ * indexed by it.
+ *
+ * ── Why the object is `.strict()` ───────────────────────────────────────────
+ *
+ * Same reason as `fileMkdirBody`: this is a shape declaration. `overwrite` in
+ * particular must be a *rejected key*, not a silently ignored one — the new
+ * protocol is creation-only, and a client that thinks it asked for an overwrite
+ * and got a 201 anyway is the exact bug `.strict()` exists to prevent.
+ *
+ * `bytes` is bounded above by `Number.MAX_SAFE_INTEGER` here and against
+ * `PANEL_UPLOAD_MAX_BYTES` in the route: the schema answers "is this a number at
+ * all", the route answers "is this number within the panel's cap" — which needs
+ * a value only the route has, and must answer 413 rather than 400.
+ */
+export const uploadCreateBody = z
+  .object({
+    path: z.string(),
+    bytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    requestId: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/),
+  })
+  .strict();
+
+/** `?offset=`, judged as digits — never `Number()`'d before it is known to be one. */
+export const uploadOffsetQuery = z.object({
+  offset: z.string().regex(/^\d+$/),
+});
+
+/**
  * Parses a request body, turning a schema failure into a 400 with the standard
  * reason phrase and nothing else.
  *

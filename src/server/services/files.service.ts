@@ -91,6 +91,12 @@ const ERRNO: Readonly<Record<string, FileErrorCode>> = {
   ENOENT: 'not_found', ENOTDIR: 'not_a_directory', EEXIST: 'exists',
   ENOTEMPTY: 'not_empty', EISDIR: 'not_a_file',
   ENOSPC: 'io_failed', EDQUOT: 'io_failed', EIO: 'io_failed', EROFS: 'io_failed',
+  // Only reachable from `linkExclusive` below: the chunked-upload protocol stages
+  // outside the workspace and links in, so a volume layout that separates the two
+  // is a storage fact — a full disk's neighbour, not a path that left the root.
+  // No legacy path can produce it (its temp file lives in the target directory),
+  // so this row changes nothing that already existed.
+  EXDEV: 'io_failed',
 };
 /**
  * errno → {@link FileErrorCode}, exported so `tests/unit/files.service.test.ts` can
@@ -179,7 +185,7 @@ async function writeAll(fh: FileHandle, bytes: Buffer): Promise<void> {
   }
 }
 /** The directory fsync of docs/FILES.md §4: a rename is durable only once this is. */
-async function fsyncDir(dir: string): Promise<void> {
+export async function fsyncDir(dir: string): Promise<void> {
   const dh = await openNoFollow(dir, constants.O_RDONLY | constants.O_DIRECTORY);
   try { await dh.sync(); } finally { await closeQuietly(dh); }
 }
@@ -309,6 +315,60 @@ export class FilesService {
     }
     await this.#commit(tmp, o.dir, o.target, o.exclusive);
   }
+  /**
+   * Narrow reuse for the chunked-upload protocol (M2.3 P6b2): the project row
+   * first, containment for a **creation** target, and the two facts the protocol
+   * has to decide from — is anything already there, and does the parent exist.
+   *
+   * Deliberately returns facts rather than throwing them: the legacy paths decide
+   * `exists` vs `not_found` inside `upload`/`createFile`, and the upload protocol
+   * makes the same two decisions from the same two `lstat`s at a different point
+   * in its own state machine. Returning them keeps one containment implementation
+   * (`#locate`) and one set of `O_NOFOLLOW` rules without either path having to
+   * re-derive them, and it lets a *reconcile* re-resolve a target that now exists
+   * without that being an error.
+   *
+   * Nothing here mutates the filesystem and nothing here audits: it is the
+   * preflight half only.
+   */
+  async uploadTarget(projectUuid: string, relativePath: string): Promise<{
+    absolute: string;
+    relative: string;
+    /** Something — file, directory, symlink, … — already occupies the target. */
+    exists: boolean;
+    /** The target's parent directory exists and is a directory. */
+    parent: boolean;
+  }> {
+    const { absolute, relative } = await this.#locate(projectUuid, relativePath, 'create');
+    const existing = await lstatOrNull(absolute);
+    const parent = await lstatOrNull(dirname(absolute));
+    return {
+      absolute,
+      relative,
+      exists: existing !== null,
+      parent: parent !== null && parent.isDirectory(),
+    };
+  }
+
+  /**
+   * The exclusive half of the atomic create, on its own: `link(2)` from an
+   * already-fsync'd staging file into a freshly revalidated target, then the
+   * directory fsync that makes the new name durable.
+   *
+   * Split out of {@link FilesService.upload} because the chunked protocol must
+   * **keep** the staging link after this returns — it is the evidence recovery
+   * uses to prove the destination is the file this process staged — and only
+   * unlink it once the database commit is durable. `EEXIST` is the residual race
+   * every creation loses honestly: the loser is answered `exists`, never an
+   * overwrite. `EXDEV` becomes `io_failed` (see {@link ERRNO}).
+   */
+  async linkExclusive(source: string, target: string): Promise<void> {
+    await guard(async () => {
+      await link(source, target);
+      await fsyncDir(dirname(target));
+    });
+  }
+
   /** 1. Listing: one `readdir`, one `lstat` per entry, never `stat`, never a recursion. */
   async list(projectUuid: string, relativePath: string, cursor?: string | undefined): Promise<ListPage> {
     return guard(async () => {

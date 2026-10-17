@@ -8,6 +8,7 @@ import type { NotifyService } from '../services/notify.service.js';
 import type { ProjectStoreService } from '../services/project-store.service.js';
 import type { ProjectsRepository } from '../services/projects.service.js';
 import type { ResourceSampler } from '../services/resources.service.js';
+import type { UploadsService } from '../services/uploads.service.js';
 import type { Watchdog } from '../services/watchdog.service.js';
 import auditRoutes from './audit.js';
 import authRoutes from './auth.js';
@@ -18,6 +19,7 @@ import projectRoutes from './projects.js';
 import securityRoutes from './security.js';
 import settingsRoutes from './settings.js';
 import sessionRoutes from './sessions.js';
+import uploadRoutes from './uploads.js';
 
 /**
  * Everything under `/${basePath}/api`.
@@ -38,6 +40,7 @@ export default async function apiRoutes(
     projectStore: ProjectStoreService;
     projects: ProjectsRepository;
     files: FilesService;
+    uploads: UploadsService;
     /** `env.PANEL_UPLOAD_MAX_BYTES`: the one number both the route and the service cap at. */
     uploadMaxBytes: number;
   },
@@ -97,6 +100,10 @@ export default async function apiRoutes(
   // what keeps `text/plain` meaning one thing inside it and another outside.
   await app.register(fileRoutes, {
     files: opts.files,
+    uploadMaxBytes: opts.uploadMaxBytes,
+  });
+  await app.register(uploadRoutes, {
+    uploads: opts.uploads,
     uploadMaxBytes: opts.uploadMaxBytes,
   });
 }

@@ -124,7 +124,18 @@ const EXPECTED_ROUTE_TREE =
   '        │       │   └── s (GET, HEAD, PUT)\n' +
   '        │       │       ├── /mkdir (POST)\n' +
   '        │       │       └── /rename (POST)\n' +
-  '        │       └── /download (GET, HEAD)\n' +
+  '        │       ├── /download (GET, HEAD)\n' +
+  // ── The chunked-upload protocol (M2.3 P6b2) ────────────────────────────────
+  // Five routes under `/uploads`. `/:uploadId` renders as one node holding
+  // GET/HEAD, so `/chunk`, `/finalize` and `/abort` are its children rather than
+  // children of `/uploads` — the same collapse shape as `files` above. It comes
+  // after `/download` in the tree, which is the order `printRoutes` emits, and
+  // this block is pinned identically in `files.test.ts`.
+  '        │       └── /uploads (POST)\n' +
+  '        │           └── /:uploadId (GET, HEAD)\n' +
+  '        │               ├── /chunk (PUT)\n' +
+  '        │               ├── /finalize (POST)\n' +
+  '        │               └── /abort (POST)\n' +
   '        └── __throw (GET, HEAD)\n';
 
 /**
