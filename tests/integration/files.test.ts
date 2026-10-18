@@ -777,51 +777,87 @@ describe('the eight file routes', () => {
     expectError(await ctx.inject({ method: 'DELETE', url: u('file', '?path='), cookies: cookieOf(cookie()) }), 400, 'invalid_path');
   });
 
-  // ── requestTimeout (C10: config is 30 s, unchanged) ─────────────────────────
-  it('requestTimeout stays 30 s and a stalled upload is cut by it', async () => {
+  // ── receive timeouts (M2.3 P6c1: 30 s ordinary protection, effective) ─────
+  it('the ordinary receive budget is 30 s, and a stalled legacy upload is cut by it', async () => {
+    // Shipped configuration, read off the running server rather than the
+    // constant: the native guard a test server pins to the historical 30 s,
+    // the header guard set directly on the Node server, and the two
+    // application-level budgets every request is armed with.
     expect(REQUEST_TIMEOUT_MS).toBe(30_000);
-    const server = ctx.app.server as unknown as {
-      requestTimeout: number;
-      headersTimeout: number;
-      connectionsCheckingInterval?: number;
-    };
+    const server = ctx.app.server as unknown as { requestTimeout: number; headersTimeout: number };
     expect(server.requestTimeout).toBe(30_000);
-    const saved = {
-      requestTimeout: server.requestTimeout,
-      headersTimeout: server.headersTimeout,
-      connectionsCheckingInterval: server.connectionsCheckingInterval,
-    };
-    // Node enforces these from a periodic checker armed when the socket server starts
-    // listening, and its native side *pairs* the two timeouts (it swaps them when
-    // headersTimeout is the larger, which is how Fastify leaves them), so all three
-    // knobs move together for this one stall and are restored in `finally`. The
-    // shipped configuration is the 30 s asserted above; only the test's live server
-    // is shortened so the stall can finish inside a test run.
-    server.requestTimeout = 400;
-    server.headersTimeout = 400;
-    server.connectionsCheckingInterval = 100;
+    expect(server.headersTimeout).toBe(30_000);
+    expect(ctx.app.bodyTimeouts).toEqual({
+      requestMs: 30_000,
+      headersMs: 30_000,
+      ordinaryMs: 30_000,
+      inactivityMs: 30_000,
+    });
+
+    // The effective half: a second server whose ordinary budget is shortened to
+    // 400 ms through the `ServerConfig` seam (production passes nothing, and no
+    // environment variable reaches any of these numbers). A stalled legacy
+    // `PUT /files` — headers and a partial body, then silence — must be cut by
+    // the *application* ordinary budget: a 408 on the wire, `Connection:
+    // close`, and no file left behind. This is the same protection the old
+    // native 30 s `requestTimeout` gave this route, now answered while the
+    // client is still connected instead of by destroying the socket.
+    const shortCtx = await createAuthTestServer(
+      {},
+      {
+        bodyTimeouts: { ordinaryMs: 400 },
+        rateLimit: { session: { capacity: 100000, refillPerSecond: 1000 } },
+      },
+    );
     try {
-      const origin = await listenLoopback(ctx.app);
-      const csrf = rawCsrf();
+      const shortAccount = await enrollAccount(shortCtx);
+      const created = await shortCtx.inject({
+        method: 'POST',
+        url: shortCtx.url('/api/projects'),
+        cookies: { [SESSION_COOKIE]: shortAccount.cookie },
+        payload: { slug: 'files-timeout' },
+      });
+      expect(created.statusCode, created.body).toBe(201);
+      const shortProject = created.json() as ProjectDto;
+      const shortWs = join(shortCtx.dataDir, 'projects', shortProject.uuid, 'workspace');
+      const session = shortCtx.app.auth.sessions.resolve(shortAccount.cookie);
+      if (session === null) throw new Error('no session for the enrolled account');
+      const csrf = csrfTokenFor(session.id, hashToken(shortAccount.cookie));
+
+      const origin = await listenLoopback(shortCtx.app);
       const target = new URL(origin);
       const head =
-        `PUT ${u('files', '?path=stalled.bin')} HTTP/1.1\r\n` +
+        `PUT ${shortCtx.url(`/api/projects/${shortProject.uuid}/files`)}?path=stalled.bin HTTP/1.1\r\n` +
         `Host: ${target.host}\r\n` +
-        `Cookie: ${SESSION_COOKIE}=${account.cookie}; ${CSRF_COOKIE}=${csrf}\r\n` +
+        `Cookie: ${SESSION_COOKIE}=${shortAccount.cookie}; ${CSRF_COOKIE}=${csrf}\r\n` +
         `${CSRF_HEADER}: ${csrf}\r\n` +
         `Content-Type: application/octet-stream\r\n` +
         `Content-Length: 100000\r\n\r\n`;
-      const { socket, closed } = openRaw(origin, head);
-      socket.write(Buffer.alloc(500, 0x61)); // headers and a partial body, then silence
+      // Collected rather than discarded, because the assertion is about the
+      // *answer*: a 408 delivered on the open socket, not a silent cut.
+      const socket = connect(Number(target.port), target.hostname);
+      let wire = '';
+      socket.on('data', (chunk) => {
+        wire += chunk.toString('latin1');
+      });
+      const closed = new Promise<void>((resolve) => {
+        socket.once('close', () => resolve());
+        socket.once('error', () => resolve());
+      });
+      socket.once('connect', () => {
+        socket.write(head);
+        socket.write(Buffer.alloc(500, 0x61)); // headers and a partial body, then silence
+      });
       const outcome = await Promise.race([closed.then(() => 'cut' as const), sleep(3000).then(() => 'open' as const)]);
       expect(outcome, 'the server did not cut the stalled upload').toBe('cut');
+      expect(wire, wire).toContain('HTTP/1.1 408');
+      expect(/^connection:\s*close$/im.test(wire), 'the 408 must refuse the connection').toBe(true);
+      expect(wire, 'the 408 body is the generic one').toContain('"code":"bad_request"');
       await sleep(200);
-      expect(existsSync(join(ws, 'stalled.bin'))).toBe(false);
-      expect(readdirSync(ws).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+      expect(existsSync(join(shortWs, 'stalled.bin'))).toBe(false);
+      expect(readdirSync(shortWs).filter((n) => n.endsWith('.tmp'))).toEqual([]);
     } finally {
-      server.requestTimeout = saved.requestTimeout;
-      server.headersTimeout = saved.headersTimeout;
-      if (saved.connectionsCheckingInterval !== undefined) server.connectionsCheckingInterval = saved.connectionsCheckingInterval;
+      await shortCtx.cleanup();
     }
   });
 

@@ -1,6 +1,7 @@
 import type { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { HttpError, requireFullSession } from '../plugins/auth.js';
 import { UploadError, UploadsService, type UploadErrorCode } from '../services/uploads.service.js';
+import type { RequestBodyTimeouts } from '../utils/request-body-timeouts.js';
 import { parseBody, uploadCreateBody, uploadOffsetQuery } from '../utils/zod-schemas.js';
 import { CANONICAL_UUID } from '../../shared/project-identity.js';
 import type { ErrorCode } from '../../shared/types.js';
@@ -57,6 +58,16 @@ export interface UploadRoutesOptions {
    * routes, from acting on unread bytes.
    */
   readonly refusedConnections: WeakSet<object>;
+  /**
+   * The per-request receive-timeout policy (`app.ts`). The chunk handler calls
+   * {@link RequestBodyTimeouts.admitChunkBody} — and nothing else in this file
+   * or any other route does — after full admission, to swap this one request's
+   * ordinary receive budget for payload inactivity. Because the upgrade hangs
+   * off this call site, no path substring, query parameter or header can
+   * obtain it: a request that never reaches the admitted handler keeps the
+   * ordinary 30 s budget it started with.
+   */
+  readonly bodyPolicy: RequestBodyTimeouts;
 }
 
 /** What a refusal becomes on the wire: a status and a code from the closed set. */
@@ -81,7 +92,11 @@ interface Failure {
  * `root_not_allowed` becomes `invalid_path` (refusing the project's own root
  * for a write is the same answer as refusing a traversal). `bad_root` becomes
  * `server_error` — it means the project's stored root is unusable, which is an
- * operator's problem and not the client's to probe.
+ * operator's problem and not the client's to probe. A fourth, `timeout`, is the
+ * M2.3 P6c1 receive deadline: the body stopped delivering payload bytes for the
+ * whole 30 s budget. It answers `408` with `bad_request` — no new code joins the
+ * closed set, and the retryable reading ("the connection stalled; resend the
+ * chunk") is exactly what the status says.
  */
 const FAILURES: Readonly<Record<UploadErrorCode, Failure>> = {
   project_not_found: { status: 404, code: 'not_found' },
@@ -97,6 +112,7 @@ const FAILURES: Readonly<Record<UploadErrorCode, Failure>> = {
   outside_root: { status: 403, code: 'path_refused' },
   root_not_allowed: { status: 400, code: 'invalid_path' },
   bad_root: { status: 500, code: 'server_error' },
+  timeout: { status: 408, code: 'bad_request' },
 };
 
 /**
@@ -376,15 +392,36 @@ export default async function uploadRoutes(app: FastifyInstance, opts: UploadRou
       try {
         const offset = offsetOf(req);
         const sha256 = digestOf(req);
-        return await uploads.appendChunk({
-          projectUuid: uuidOf(req),
-          sessionId: req.session!.id,
-          uploadId: uploadIdOf(req),
-          offset,
-          sha256,
-          source,
-          declaredLength: req.headers['content-length'],
-        });
+        const projectUuid = uuidOf(req);
+        const uploadId = uploadIdOf(req);
+        // ── The one grant of the inactivity policy ──────────────────────────
+        // Reached only by this exact route, and only once `requireFullSession`
+        // (preHandler), the constant chunk ceiling, the ownership-scoped job
+        // bound and the frame's own shape checks have all admitted the
+        // request. From here until `settled()`, only positive payload bytes on
+        // THIS request's body reset its 30 s clock — no other request, no
+        // empty frame, no header can. Every other route, and this route on any
+        // rejection above, keeps the ordinary receive budget it armed at the
+        // root scope.
+        const bodyWatch = opts.bodyPolicy.admitChunkBody(req);
+        try {
+          return await uploads.appendChunk({
+            projectUuid,
+            sessionId: req.session!.id,
+            uploadId,
+            offset,
+            sha256,
+            source,
+            declaredLength: req.headers['content-length'],
+            ...(bodyWatch !== null ? { bodyWatch } : {}),
+          });
+        } finally {
+          // The reader settled — bytes accepted, refused, or cancelled by the
+          // deadline itself — so monitoring stops here: hashing and fsync work
+          // after the body must never be cut, and no timer may outlive the
+          // read. Idempotent with the watch's own settle path.
+          bodyWatch?.settled();
+        }
       } catch (err) {
         const failure = failed(req.log, err);
         if (!consumed) {

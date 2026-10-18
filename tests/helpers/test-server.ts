@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildServer } from '../../src/server/app.js';
+import { buildServer, REQUEST_TIMEOUT_MS } from '../../src/server/app.js';
 import { closeDb } from '../../src/server/db.js';
 import type { Env } from '../../src/server/env.js';
 import type { Clock, Sleep } from '../../src/server/utils/clock.js';
@@ -188,6 +188,22 @@ export interface CreateTestServerOptions {
    * Pass `''` to simulate a tree with no client bundle at all.
    */
   clientDir?: string;
+  /**
+   * Receive-timeout overrides.
+   *
+   * By default a test server pins the **native** `server.requestTimeout` to the
+   * historical 30 s (`REQUEST_TIMEOUT_MS`) — the number `rate-limit.test.ts`
+   * reads off the running server — while the application-level ordinary and
+   * inactivity budgets keep their production 30 s values. A test that needs the
+   * *production* native ceiling (the >30 s default-policy upload test) passes
+   * `{ requestMs: HTTP_REQUEST_RECEIVE_TIMEOUT_MS }` explicitly.
+   */
+  bodyTimeouts?: {
+    requestMs?: number;
+    headersMs?: number;
+    ordinaryMs?: number;
+    inactivityMs?: number;
+  };
   /** Reuse an existing data directory, to simulate a restart against the same volume. */
   dataDir?: string;
   /** Skip removing the data directory on cleanup, so a restart can reuse it. */
@@ -217,6 +233,11 @@ export async function createTestServer(
     ...(opts.metrics ? { metrics: opts.metrics } : {}),
     ...(opts.notify ? { notify: opts.notify } : {}),
     ...(opts.watchdog ? { watchdog: opts.watchdog } : {}),
+    // Test servers keep the historical 30 s native `requestTimeout` (what
+    // `rate-limit.test.ts` reads off the running server); production — and any
+    // test that asks for it explicitly — gets the 300 s ceiling. The
+    // application-level budgets are 30 s either way.
+    bodyTimeouts: { requestMs: REQUEST_TIMEOUT_MS, ...opts.bodyTimeouts },
     client: { dir: opts.clientDir ?? clientFixtureDir() },
   });
 

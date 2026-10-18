@@ -35,6 +35,7 @@ import {
 } from '../../src/server/services/uploads.service.js';
 import { FakeClock } from '../helpers/fake-clock.js';
 import { isoFrom } from '../../src/server/utils/clock.js';
+import { BodyTimeoutError, type ChunkBodyWatch } from '../../src/server/utils/request-body-timeouts.js';
 
 const KEY = Buffer.from('u'.repeat(32)).toString('base64');
 const CHUNK = 64; // small chunks so multi-chunk paths are easy to drive
@@ -1115,6 +1116,84 @@ describe('G · one operation stops at an exact instant, nothing half-made is obs
     expect(view.received).toBe(0);
   });
 
+  it('publishes a create in order — file sync, directory sync, journal identity — and claims an identity only after both syncs', async () => {
+    // M2.3 P6c1's publication order, observed step by step from inside the
+    // real service: at each instant the journal itself is read, so the test
+    // proves what was durable-when — not merely which calls happened in which
+    // order on a mock.
+    const observed: Array<{ step: string; stageIno: number | null; stageExists: boolean }> = [];
+    const svc = build({
+      observeCreateSync: (step) => {
+        const id = soleId();
+        observed.push({
+          step,
+          stageIno: (db.prepare('SELECT stage_ino FROM uploads WHERE id = ?').get(id) as { stage_ino: number | null }).stage_ino,
+          stageExists: existsSync(stagePath(id)),
+        });
+      },
+    });
+
+    const result = await svc.create({ projectUuid, sessionId: SESSION, path: 'published-in-order.bin', bytes: CHUNK, requestId: reqId() });
+    expect(result.created).toBe(true);
+    expect(result.view.state).toBe('open');
+
+    expect(observed.map((o) => o.step)).toEqual(['file_sync', 'dir_sync', 'persist_identity']);
+    // Each sync publishes a stage that already exists on disk: the syncs are
+    // durability barriers around a real file, not bookkeeping around a write.
+    for (const o of observed) expect(o.stageExists, `${o.step} must observe a real stage file`).toBe(true);
+    // …but the journal names no identity until the last of them: before
+    // `persist_identity` the marker is NULL, which `#readyLocked` reads as
+    // "interrupted before publication", never as a ready job. The old order
+    // persisted first and synced after — a crash between the two left a row
+    // claiming an identity the volume had not promised.
+    expect(observed[0]?.stageIno, 'the file sync must precede any published identity').toBeNull();
+    expect(observed[1]?.stageIno, 'the directory sync must precede any published identity').toBeNull();
+    expect(observed[2]?.stageIno, 'persist_identity observes the row it just wrote').not.toBeNull();
+
+    // After all three, the job is genuinely usable, identity and all.
+    const view = await build().status({ projectUuid, sessionId: SESSION, uploadId: result.view.uploadId! });
+    expect(view.state).toBe('open');
+  });
+
+  it('a body deadline that fires mid-read fails the append with `timeout` and releases the per-upload lock', async () => {
+    const id = await open('deadline.bin', CHUNK);
+    const deadline = new BodyTimeoutError();
+    const progress: number[] = [];
+    let settles = 0;
+    const watch: ChunkBodyWatch = {
+      progress: (bytes) => { progress.push(bytes); },
+      settled: () => { settles += 1; },
+      // The deadline expires the moment the reader registers its cancel —
+      // exactly the race `attach` settles instead of leaving a read waiting
+      // on a socket that will never speak again.
+      attach: (cancel) => { cancel(deadline); return () => {}; },
+    };
+
+    const body = Buffer.alloc(CHUNK, 0x64);
+    const svc = build();
+    await expectCode(
+      () => svc.appendChunk({
+        projectUuid, sessionId: SESSION, uploadId: id, offset: 0,
+        sha256: sha(body), source: stream(body), declaredLength: String(CHUNK), bodyWatch: watch,
+      }),
+      'timeout',
+    );
+    // The failed read charged nothing, published nothing, and settled its
+    // watch exactly once so no deadline can outlive it.
+    expect(receivedOf(id)).toBe(0);
+    expect(stateOf(id)).toBe('open');
+    expect(progress, 'no payload byte was consumed before the cancel').toEqual([]);
+    expect(settles).toBe(1);
+    // The service's `finally` released the single-flight lock: on this very
+    // same instance — whose guard would answer `conflict` if the lock
+    // leaked — the very same offset now succeeds.
+    await svc.appendChunk({
+      projectUuid, sessionId: SESSION, uploadId: id, offset: 0,
+      sha256: sha(body), source: stream(body), declaredLength: String(CHUNK),
+    });
+    expect(receivedOf(id)).toBe(CHUNK);
+  });
+
   it('a finalize held after its durable intent links nothing until released, and audits exactly once', async () => {
     const body = Buffer.alloc(CHUNK, 0x62);
     const id = await open('held-intent.bin', CHUNK);
@@ -1413,6 +1492,59 @@ describe('I · the body reader owns its memory and its listeners', () => {
     const res = await readBoundedChunk(ended, CHUNK);
     expect(res.over).toBe(false);
     expect(res.bytes.length).toBe(0);
+  });
+
+  it('reports every piece’s length to a watch and settles a pending read with the deadline’s own error', async () => {
+    const src = new PassThrough();
+    let cancel: ((err: unknown) => void) | undefined;
+    let settles = 0;
+    const progress: number[] = [];
+    const watch: ChunkBodyWatch = {
+      progress: (bytes) => { progress.push(bytes); },
+      settled: () => { settles += 1; },
+      attach: (c) => { cancel = c; return () => { cancel = undefined; }; },
+    };
+
+    const reading = readBoundedChunk(src, CHUNK, undefined, watch);
+    src.write(Buffer.alloc(8, 0x41));
+    src.write(Buffer.alloc(4, 0x42));
+    // Every payload piece reports its length, in arrival order, so the policy
+    // layer — not this reader — decides which of them reset the clock.
+    await vi.waitFor(() => { expect(progress).toEqual([8, 4]); }, { timeout: 2000 });
+
+    // The deadline expires mid-read: the promise settles with the very error
+    // it was cancelled with — never a hang on a socket that went quiet.
+    const deadline = new BodyTimeoutError();
+    cancel?.(deadline);
+    await expect(reading).rejects.toBe(deadline);
+    expect(settles, 'the watch settles exactly once, in either direction').toBe(1);
+    // The reader left nothing of itself on the stream.
+    expect(src.listenerCount('data')).toBe(0);
+    expect(src.listenerCount('end')).toBe(0);
+    expect(src.listenerCount('close')).toBe(0);
+    src.destroy();
+  });
+
+  it('a completed read settles its watch once and unregisters its cancel, so a deadline can never fire into finished work', async () => {
+    const src = new PassThrough();
+    let settles = 0;
+    let detaches = 0;
+    const watch: ChunkBodyWatch = {
+      progress: () => {},
+      settled: () => { settles += 1; },
+      attach: () => () => { detaches += 1; },
+    };
+
+    const body = Buffer.alloc(CHUNK, 0x42);
+    const reading = readBoundedChunk(src, CHUNK, undefined, watch);
+    src.write(body);
+    src.end();
+    const res = await reading;
+    expect(res.over).toBe(false);
+    expect(res.bytes.equals(body)).toBe(true);
+    expect(settles, 'a finished read stops the monitoring at once').toBe(1);
+    expect(detaches, 'the cancel is unregistered on settle').toBe(1);
+    src.destroy();
   });
 });
 

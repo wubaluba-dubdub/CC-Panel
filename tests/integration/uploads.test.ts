@@ -487,7 +487,8 @@ describe('the chunk route keeps P6b1’s early-413 flush-and-close', () => {
     expect(ex.status, ex.raw).toBe(413);
     expect(JSON.parse(ex.body)).toEqual({ error: STATUS_CODES[413], code: 'too_large' });
     expect(ex.responses, 'a connection that must not be recycled answers once').toBe(1);
-    // Seconds, not the 30-second requestTimeout this stage deliberately keeps.
+    // Seconds, not the 30-second ordinary receive budget (nor the native
+    // ceiling above it): the early 413 never waits on a body at all.
     expect(ex.receivedMs, ex.raw).not.toBeNull();
     expect(ex.receivedMs as number).toBeLessThan(3000);
     // Not one body byte crossed the wire: this side wrote the header block alone,

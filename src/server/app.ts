@@ -54,6 +54,14 @@ import { proxyBootWarning } from './utils/outbound-http.js';
 import { resolvePublicOrigin, type PublicOrigin } from './utils/public-origin.js';
 import { localeFromAcceptLanguage } from './utils/accept-language.js';
 import { isErrorCode, type ErrorCode, type ErrorResponse } from '../shared/types.js';
+import {
+  RequestBodyTimeouts,
+  REQUEST_TIMEOUT_MS,
+  HEADER_RECEIVE_TIMEOUT_MS,
+  HTTP_REQUEST_RECEIVE_TIMEOUT_MS,
+  UPLOAD_INACTIVITY_TIMEOUT_MS,
+  type ResolvedBodyTimeouts,
+} from './utils/request-body-timeouts.js';
 
 /**
  * Global request body limit.
@@ -65,17 +73,15 @@ import { isErrorCode, type ErrorCode, type ErrorResponse } from '../shared/types
  */
 export const BODY_LIMIT_BYTES = 64 * 1024;
 
-/**
- * How long a client may take to *deliver* a request.
- *
- * Fastify's `requestTimeout` bounds receipt of the request — headers and body — not
- * the handler, which is what makes it safe to set here at all: the progressive
- * delay pads a failed login by up to thirty seconds inside the handler, and a
- * timeout that counted handler time would cut every slow-path login off at the
- * knees. Thirty seconds is generous for 64 KiB and closes the slow-loris shape
- * where a socket dribbles a byte a minute and holds a connection open for free.
- */
-export const REQUEST_TIMEOUT_MS = 30_000;
+// The four receive-timeout constants and the per-request policy live in
+// `utils/request-body-timeouts.ts` and are re-exported here so tests import the
+// actual definitions from one stable place.
+export {
+  REQUEST_TIMEOUT_MS,
+  HEADER_RECEIVE_TIMEOUT_MS,
+  HTTP_REQUEST_RECEIVE_TIMEOUT_MS,
+  UPLOAD_INACTIVITY_TIMEOUT_MS,
+};
 
 /**
  * How often the chunked-upload sweep runs.
@@ -179,6 +185,12 @@ declare module 'fastify' {
     projectStore: ProjectStoreService;
     /** The project identity repository — the database half of the same pair. */
     projects: ProjectsRepository;
+    /**
+     * The four receive-timeout numbers this server was built with, resolved —
+     * so a test reads what actually applied off the running instance rather
+     * than assuming a constant did.
+     */
+    bodyTimeouts: ResolvedBodyTimeouts;
   }
 }
 
@@ -263,6 +275,32 @@ export interface ServerConfig {
     startTimer?: StartTimer;
     /** Arm the real 30 s interval even under vitest. Off by default. */
     autoStart?: boolean;
+  };
+  /**
+   * The four receive-timeout numbers, resolved once per built server.
+   *
+   * Production passes none and gets the production defaults: a 300 s native
+   * `server.requestTimeout` ceiling — high enough that a *progressing* upload is
+   * never cut by it — under an application-level 30 s ordinary body budget and
+   * a 30 s admitted-chunk payload-inactivity budget (see
+   * `utils/request-body-timeouts.ts` for why the ordinary protection moved out
+   * of the native number).
+   *
+   * Test seam only, and deliberately not an environment variable: the suite
+   * pins the native ceiling back to 30 s on ordinary test servers (the bound
+   * `rate-limit.test.ts` reads off the running server), while the >30 s
+   * default-policy test passes the production numbers explicitly to assert
+   * exactly what ships.
+   */
+  bodyTimeouts?: {
+    /** Native `server.requestTimeout`. Production: `HTTP_REQUEST_RECEIVE_TIMEOUT_MS`. */
+    requestMs?: number;
+    /** Native `server.headersTimeout`. Production: `HEADER_RECEIVE_TIMEOUT_MS`. */
+    headersMs?: number;
+    /** Ordinary body budget. Production: `REQUEST_TIMEOUT_MS`. */
+    ordinaryMs?: number;
+    /** Admitted-chunk payload-idle budget. Production: `UPLOAD_INACTIVITY_TIMEOUT_MS`. */
+    inactivityMs?: number;
   };
 }
 
@@ -400,6 +438,20 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
         ? { logger: false }
         : { loggerInstance: createRedactedLogger({ basePath, elide }) };
 
+  // ── The four receive-timeout numbers, resolved once ────────────────────────
+  //
+  // Defaults are the production constants; the seam exists only so the suite
+  // can pin the *native* ceiling to its historical 30 s on ordinary test
+  // servers. The application-level budgets below are per-request timers owned
+  // by `RequestBodyTimeouts`, because Node's `requestTimeout` is server-wide
+  // and cannot be relaxed per route.
+  const bodyTimeouts: ResolvedBodyTimeouts = {
+    requestMs: config.bodyTimeouts?.requestMs ?? HTTP_REQUEST_RECEIVE_TIMEOUT_MS,
+    headersMs: config.bodyTimeouts?.headersMs ?? HEADER_RECEIVE_TIMEOUT_MS,
+    ordinaryMs: config.bodyTimeouts?.ordinaryMs ?? REQUEST_TIMEOUT_MS,
+    inactivityMs: config.bodyTimeouts?.inactivityMs ?? UPLOAD_INACTIVITY_TIMEOUT_MS,
+  };
+
   const app = Fastify({
     ...loggerOptions,
     // ── Framework-level rejections ────────────────────────────────────────────
@@ -460,12 +512,29 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
     }),
     trustProxy: env.PANEL_TRUST_PROXY,
     bodyLimit: BODY_LIMIT_BYTES,
-    requestTimeout: REQUEST_TIMEOUT_MS,
+    // The native entire-request guard, raised to the production ceiling so a
+    // long *progressing* upload is never cut by it: per-request budgets below
+    // (ordinary 30 s, admitted-chunk payload-idle 30 s) are what actually police
+    // stalled payloads, and they can answer 408 while the client is still
+    // connected. Test servers pass the historical 30 s through the seam above.
+    requestTimeout: bodyTimeouts.requestMs,
     // Constant-time base path gate. Runs before routing, so a wrong prefix never
     // reaches find-my-way and cannot be brute-forced character by character
     // through the router's traversal timing. See plugins/base-path.ts.
     rewriteUrl: createBasePathGate(basePath),
   });
+
+  // Fastify exposes `requestTimeout` as an option but not `headersTimeout`, so
+  // the header-receive guard is set straight on the Node server — before
+  // `listen()`, and verified rather than assumed, because a header guard that
+  // silently failed to apply would leave the slow-header shape unprotected.
+  app.server.headersTimeout = bodyTimeouts.headersMs;
+  if (
+    app.server.requestTimeout !== bodyTimeouts.requestMs ||
+    app.server.headersTimeout !== bodyTimeouts.headersMs
+  ) {
+    throw new Error('receive timeouts failed to apply to the HTTP server');
+  }
 
   // ── Authentication services ────────────────────────────────────────────────
   const runtime = createAuthRuntime({
@@ -588,6 +657,22 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
   app.decorate('metrics', metrics);
   app.decorate('notify', notify);
   app.decorate('watchdog', watchdog);
+  app.decorate('bodyTimeouts', bodyTimeouts);
+
+  // ── The per-request receive-timeout policy ─────────────────────────────────
+  //
+  // One instance per server, living exactly as long as it (the `onClose` hook
+  // below disposes every armed timer). It owns the ordinary 30 s body budget as
+  // per-request timers — the native `requestTimeout` cannot be relaxed per
+  // route, so an admitted chunk swaps its own timer for payload inactivity
+  // instead — and it owns the refused-connection set `routes/api.ts` marks into,
+  // because the ordinary 408 is delivered here and has to join the same
+  // refused-connection policy a route refusal uses. See the module comment in
+  // `utils/request-body-timeouts.ts` for the full ownership rules.
+  const bodyPolicy = new RequestBodyTimeouts({
+    timeouts: bodyTimeouts,
+    errorBody: genericErrorBody,
+  });
 
   // ── Projects: the directory store and the identity repository ──────────────
   //
@@ -838,6 +923,18 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
     ),
   );
 
+  // ── The ordinary receive budget, on every request that declares a body ─────
+  //
+  // Root scope, before any `register()` call, so the API's mutations inherit it
+  // exactly as they inherit the origin check above. Arming *after* an
+  // admission hook would leave the stalled bytes of a rejected request to the
+  // native 300 s ceiling — which is precisely the slow-loris shape the 30 s
+  // budget exists to cut. Nothing here ever blocks the hook chain: it sets a
+  // timer and returns, and the admitted chunk route swaps its own timer for
+  // payload inactivity once — and only once — it has admitted a body.
+  app.addHook('onRequest', bodyPolicy.onRequest);
+  app.addHook('onResponse', bodyPolicy.onResponse);
+
   // ── Health check (outside base path) ───────────────────────────────────────
   //
   // Registered here, at the root scope and after the origin hook, so it inherits that
@@ -872,6 +969,12 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
     files,
     uploads,
     uploadMaxBytes: env.PANEL_UPLOAD_MAX_BYTES,
+    // The one shared refused-connection set: the ordinary 408 delivered by
+    // `bodyPolicy` marks into it, and the ancestor hook in `routes/api.ts`
+    // hijacks anything later arriving on a marked connection — so a stalled
+    // ordinary body and a refused chunk body join the same policy.
+    refusedConnections: bodyPolicy.refusedConnections,
+    bodyPolicy,
     prefix: `/${basePath}`,
   });
 
@@ -945,6 +1048,10 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
     // Disarms the upload sweep timer: a background pass would otherwise tick
     // against a closed database and a deleted data directory after `close()`.
     uploads.stop();
+    // Clears every per-request body timer still armed, so a connection that was
+    // mid-receive when the server closed cannot fire a 408 into a reply object
+    // whose server is gone. Idempotent, and the only place that clears them all.
+    bodyPolicy.dispose();
     // Disarms the timer **and** removes the run marker: `app.close()` is the panel's
     // own definition of going down deliberately, and the marker's absence at the next
     // boot is what says so. Every path that reaches a graceful shutdown goes through

@@ -10,6 +10,7 @@ import type { ProjectsRepository } from '../services/projects.service.js';
 import type { ResourceSampler } from '../services/resources.service.js';
 import type { UploadsService } from '../services/uploads.service.js';
 import type { Watchdog } from '../services/watchdog.service.js';
+import type { RequestBodyTimeouts } from '../utils/request-body-timeouts.js';
 import auditRoutes from './audit.js';
 import authRoutes from './auth.js';
 import fileRoutes from './files.js';
@@ -50,6 +51,15 @@ export default async function apiRoutes(
     uploads: UploadsService;
     /** `env.PANEL_UPLOAD_MAX_BYTES`: the one number both the route and the service cap at. */
     uploadMaxBytes: number;
+    /**
+     * The shared rejected-connection set, owned by `app.ts`'s
+     * `RequestBodyTimeouts` instance — which also marks into it when it
+     * delivers an ordinary 408 itself. One set, so both refusal paths join the
+     * same ancestor hijack below.
+     */
+    refusedConnections: WeakSet<object>;
+    /** The per-request receive-timeout policy; the chunk route upgrades through it. */
+    bodyPolicy: RequestBodyTimeouts;
   },
 ): Promise<void> {
   const { runtime, limiter } = opts;
@@ -65,8 +75,8 @@ export default async function apiRoutes(
   // CSRF hooks — hijacks any request that arrives on a marked connection:
   // `reply.hijack()` ends the hook chain before any handler (and before any
   // rate-limit token is spent) runs, so unread bytes can never become a
-  // mutation. One WeakSet, one hook, at the ancestor every API route inherits.
-  const refusedConnections = new WeakSet<object>();
+  // mutation. One set, one hook, at the ancestor every API route inherits.
+  const refusedConnections = opts.refusedConnections;
 
   app.addHook('onRequest', async (req: FastifyRequest, reply: FastifyReply) => {
     if (refusedConnections.has(req.raw.socket)) reply.hijack();
@@ -130,6 +140,7 @@ export default async function apiRoutes(
   await app.register(uploadRoutes, {
     uploads: opts.uploads,
     uploadMaxBytes: opts.uploadMaxBytes,
-    refusedConnections,
+    refusedConnections: opts.refusedConnections,
+    bodyPolicy: opts.bodyPolicy,
   });
 }

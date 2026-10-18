@@ -6,6 +6,7 @@ import type { Database } from 'better-sqlite3';
 import { getDb } from '../db.js';
 import { type Clock, isoFrom, systemClock } from '../utils/clock.js';
 import { PathEscape } from '../utils/contain-path.js';
+import { BodyTimeoutError, type ChunkBodyWatch } from '../utils/request-body-timeouts.js';
 import { AuditEvent, AuditService } from './audit.service.js';
 import { FileError, fsyncDir, type FilesService } from './files.service.js';
 import { ProjectsRepository } from './projects.service.js';
@@ -108,7 +109,15 @@ export type UploadErrorCode =
   | 'symlink'
   | 'outside_root'
   | 'root_not_allowed'
-  | 'bad_root';
+  | 'bad_root'
+  /**
+   * The body stopped delivering payload bytes for the whole receive budget
+   * (M2.3 P6c1). Raised by the per-request timer through
+   * `utils/request-body-timeouts.ts`, settled into the pending read so the
+   * normal error pipeline answers it — the route maps it to `408` and the
+   * service's `finally` still releases the per-upload single-flight lock.
+   */
+  | 'timeout';
 
 export class UploadError extends Error {
   readonly code: UploadErrorCode;
@@ -169,6 +178,11 @@ export function asUploadError(err: unknown): UploadError {
       case 'bad_root': return new UploadError('bad_root');
     }
   }
+  // The M2.3 P6c1 receive deadline: the body stopped delivering payload bytes
+  // for the whole budget. Matched before the errno fallback deliberately — the
+  // fallback would read it as `io_failed` and tell the client to ask an
+  // operator about a connection it stalled itself.
+  if (err instanceof BodyTimeoutError) return new UploadError('timeout');
   const errno = errnoOf(err);
   const code = errno === undefined ? undefined : ERRNO[errno];
   return new UploadError(code ?? 'io_failed');
@@ -261,11 +275,23 @@ export interface ChunkRetainedProbe {
  * {@link swallowError}, installed once per stream: it prevents the uncaught
  * late `error` an early response can produce, without retaining a single byte
  * of reader state. Repeated reads on one stream therefore add no listeners.
+ *
+ * ── The watch (M2.3 P6c1) ───────────────────────────────────────────────────
+ *
+ * With a `watch`, every piece that carries payload bytes reports its length —
+ * that is the only thing that may reset an inactivity deadline — and the
+ * watch's `attach` registers the reader's cancel, so a deadline that expires
+ * mid-read settles *this* promise with the timeout error instead of leaving it
+ * waiting on a socket that will never speak again. Settling in either
+ * direction unregisters the cancel and calls `watch.settled()`, so the
+ * deadline cannot fire into a read that already finished and the fsync work
+ * after the body is never cut.
  */
 export function readBoundedChunk(
   source: NodeJS.ReadableStream,
   limit: number,
   onRetained?: ChunkRetainedProbe | undefined,
+  watch?: ChunkBodyWatch | undefined,
 ): Promise<{ bytes: Buffer; over: boolean }> {
   return new Promise<{ bytes: Buffer; over: boolean }>((resolve, reject) => {
     // The one and only piece of memory this reader will ever own.
@@ -274,6 +300,7 @@ export function readBoundedChunk(
     let ended = false;
     let settled = false;
     let onError: ((err: unknown) => void) | null = null;
+    let detachWatch: (() => void) | undefined;
 
     const detach = (): void => {
       source.off('data', onData);
@@ -290,6 +317,8 @@ export function readBoundedChunk(
       if (settled) return;
       settled = true;
       detach();
+      detachWatch?.();
+      detachWatch = undefined;
       // Installed before the outcome is handed back, so a body that is still
       // being destroyed by its connection can never become an uncaught error.
       if (!swallowInstalled.has(source)) {
@@ -297,12 +326,17 @@ export function readBoundedChunk(
         source.on('error', swallowError);
       }
       onRetained?.([owned.subarray(0, Math.max(total, 0))]);
+      // The payload finished (or the read failed): stop monitoring at once.
+      watch?.settled();
       finish();
     };
 
     const onData = (piece: Buffer | string): void => {
       if (settled) return;
       const buf = Buffer.isBuffer(piece) ? piece : Buffer.from(piece, 'utf8');
+      // Payload bytes arrived on THIS request's body: the one event that
+      // resets the inactivity clock. Empty pieces report nothing.
+      watch?.progress(buf.length);
       const room = limit + 1 - total;
       if (buf.length >= room) {
         // Copy only the permitted prefix plus the one overflow sentinel; the
@@ -350,7 +384,17 @@ export function readBoundedChunk(
     // state settles it instead. The listeners are dropped by `settle` exactly as
     // they are for an ordinary outcome, so an early settle adds no retention.
     const prior = priorTerminalState(source);
-    if (prior === null) return;
+    if (prior === null) {
+      // The read is genuinely pending, so register the deadline's cancel now.
+      // If the deadline fired before this reader attached, `attach` cancels
+      // immediately and the settle runs synchronously — which is exactly the
+      // property that keeps a late reader from waiting forever.
+      detachWatch = watch?.attach((err) => {
+        if (settled) return;
+        settle(() => reject(err));
+      });
+      return;
+    }
     if (prior.normal) settle(() => resolve({ bytes: owned.subarray(0, total), over: false }));
     else settle(() => reject(prior.error));
   });
@@ -481,6 +525,15 @@ export interface ChunkInput {
   readonly source: NodeJS.ReadableStream;
   /** The declared `Content-Length`, or undefined when the body is unframed. */
   readonly declaredLength?: string | string[] | undefined;
+  /**
+   * The M2.3 P6c1 payload-progress/cancel seam, supplied by the chunk route
+   * only after it admitted this request (see `routes/uploads.ts`). The reader
+   * reports payload bytes to it — the only thing that resets its inactivity
+   * clock — and settles with its error when the deadline expires, which is
+   * how a stalled body becomes a `timeout` through the normal error pipeline.
+   * A direct service caller (the suite) passes none and gets no timers at all.
+   */
+  readonly bodyWatch?: ChunkBodyWatch | undefined;
 }
 
 export interface UploadsServiceOptions {
@@ -539,6 +592,20 @@ export interface UploadsServiceOptions {
    */
   readonly failStageLstat?: boolean | undefined;
   readonly failTargetLstat?: boolean | undefined;
+  /**
+   * TEST SEAM: observes the publication-ordering syscalls of `#openJob` in the
+   * exact order they complete — `file_sync`, `dir_sync`, `persist_identity`.
+   *
+   * The ordering *is* the durability contract of a create (file durable, then
+   * directory entry, then the journal's claim), and a happy-path assertion
+   * alone would not distinguish "happened in this order" from "happened to be
+   * called in this order". A test that needs the third step to run before the
+   * first installs this and records the sequence. Production passes none and no
+   * `src/` file reads it.
+   */
+  readonly observeCreateSync?:
+    | ((step: 'file_sync' | 'dir_sync' | 'persist_identity') => void)
+    | undefined;
 }
 
 export interface CreateResult {
@@ -598,6 +665,9 @@ export class UploadsService {
   readonly #failRecoveryDestDirFsync: boolean;
   readonly #failStageLstat: boolean;
   readonly #failTargetLstat: boolean;
+  readonly #observeCreateSync:
+    | ((step: 'file_sync' | 'dir_sync' | 'persist_identity') => void)
+    | undefined;
   /** Upload ids with an append/finalize/abort/create-stage running right now. */
   readonly #busy = new Set<string>();
   /**
@@ -638,6 +708,7 @@ export class UploadsService {
     this.#failRecoveryDestDirFsync = opts.failRecoveryDestDirFsync ?? false;
     this.#failStageLstat = opts.failStageLstat ?? false;
     this.#failTargetLstat = opts.failTargetLstat ?? false;
+    this.#observeCreateSync = opts.observeCreateSync;
   }
 
   /** Uploads this process is mid-operation on. Cleared on close; state is not. */
@@ -941,13 +1012,39 @@ export class UploadsService {
       const st = await fh.stat();
       if (!st.isFile() || st.nlink !== 1) throw new UploadError('io_failed');
       identity = { dev: st.dev, ino: st.ino };
+      // ── Publication ordering (M2.3 P6c1) ────────────────────────────────────
+      // Three steps, in this order, because each publishes something the next
+      // one depends on — and the journal row must be the *last* of them:
+      //
+      //  1. `fh.sync()` — the file itself. An empty file has no data blocks,
+      //     but the inode's existence and mode are metadata, and syncing the
+      //     descriptor makes them durable before anything else may claim them.
+      //  2. `fsyncDir` — the directory entry. Until this lands, a power cut can
+      //     lose the *name* while keeping the inode, which is exactly the
+      //     "bytes nobody can reach" state the sweep later has to guess about.
+      //  3. persist dev/ino — the journal's claim. Only now is the identity
+      //     recorded, and the invariant the recovery pass depends on holds at
+      //     every instant: a row that names a dev/ino names a file whose bytes
+      //     and directory entry are already durable. Before this statement the
+      //     marker is NULL, and `#readyLocked` reads that NULL as "interrupted
+      //     before publication" — never as a ready job.
+      //
+      // The old order persisted first and synced after, so a crash in between
+      // left a row claiming an identity the volume had not promised: recovery
+      // could find no directory entry for a "published" stage and had to fail
+      // the job closed as `recovery='unknown'` rather than rebuild it. Now the
+      // worst case is the conservative one — a durable stage no row claims —
+      // and `#recoverOpenLocked`'s existing policy handles it: the job is
+      // retired with its evidence preserved and its bytes still charged, never
+      // answered READY on an identity the volume never promised.
+      await fh.sync();
+      this.#observeCreateSync?.('file_sync');
+      await fsyncDir(stageDir);
+      this.#observeCreateSync?.('dir_sync');
       this.#db
         .prepare('UPDATE uploads SET stage_dev = ?, stage_ino = ?, updated_at = ? WHERE id = ?')
         .run(st.dev, st.ino, isoFrom(now), row.id);
-      // The new name is durable before READY is answered: a create that returns
-      // 201 and loses its stage in a power cut would be a promise the disk
-      // cannot keep.
-      await fsyncDir(stageDir);
+      this.#observeCreateSync?.('persist_identity');
       await this.#holdCreateBeforeReady?.();
     } catch (err) {
       await closeQuietly(fh);
@@ -1851,13 +1948,20 @@ export class UploadsService {
    * the caller fails closed instead of mistaking a truncated body for a short
    * one. The `error` listener stays attached after settling, because a stream
    * that emits `error` with no listener takes the process down.
+   *
+   * The optional `watch` is this request's payload-progress/cancel seam (M2.3
+   * P6c1): every payload byte resets its inactivity clock, and its deadline
+   * cancels this read with a `BodyTimeoutError` — which `asUploadError` maps
+   * to `timeout`. It is threaded from `ChunkInput`, so only the chunk route —
+   * which grants it after admission — can give a read one.
    */
   async #readChunk(
     source: NodeJS.ReadableStream,
     limit: number,
+    watch?: ChunkBodyWatch | undefined,
   ): Promise<{ bytes: Buffer; over: boolean }> {
     await beforeReadHold?.();
-    return readBoundedChunk(source, limit);
+    return readBoundedChunk(source, limit, undefined, watch);
   }
 
   /**
@@ -1926,7 +2030,7 @@ export class UploadsService {
     if (recorded.length <= 0 || recorded.length > this.#chunkBytes) {
       throw new UploadError('conflict');
     }
-    const body = await this.#readChunk(input.source, recorded.length);
+    const body = await this.#readChunk(input.source, recorded.length, input.bodyWatch);
     if (body.over) {
       // The resend carried more bytes than the recorded chunk it claims to
       // replay. That is an oversized body — exactly the case the route marks
@@ -1962,7 +2066,7 @@ export class UploadsService {
     const allowed = Math.min(this.#chunkBytes, remaining);
     if (declared !== null && declared > allowed) throw new UploadError('too_large');
 
-    const body = await this.#readChunk(input.source, allowed);
+    const body = await this.#readChunk(input.source, allowed, input.bodyWatch);
     if (body.over) throw new UploadError('too_large');
     if (body.bytes.length === 0 || body.bytes.length < allowed) {
       throw new UploadError('bad_request');
