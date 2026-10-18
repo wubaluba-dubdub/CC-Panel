@@ -194,6 +194,37 @@ const swallowInstalled = new WeakSet<object>();
 /** A listener that closes over nothing. Attaching it retains no reader state. */
 const swallowError = (): void => {};
 
+/** The stream facts {@link readBoundedChunk} consults. Every field is optional. */
+interface TerminalState {
+  readonly readableEnded?: boolean | undefined;
+  readonly destroyed?: boolean | undefined;
+  readonly closed?: boolean | undefined;
+  readonly aborted?: boolean | undefined;
+  readonly errored?: unknown;
+}
+
+/**
+ * How an **already-terminated** source settles a reader that attaches after the
+ * fact: events emitted before a listener exists are never re-emitted, so the
+ * source's own state is the only evidence there is.
+ *
+ * - `normal` — `'end'` already fired, so every byte it had was delivered and the
+ *   read answers empty. The caller judges that against the expected chunk
+ *   length; nothing is invented.
+ * - `premature` — closed, destroyed or aborted before ending. With the error the
+ *   stream recorded, when it recorded one, so an `ECONNRESET` stays an
+ *   `ECONNRESET`; never a short but "valid" body.
+ */
+function priorTerminalState(source: NodeJS.ReadableStream): { normal: boolean; error?: unknown } | null {
+  const state = source as TerminalState;
+  if (state.readableEnded === true) return { normal: true };
+  if (state.errored !== null && state.errored !== undefined) return { normal: false, error: state.errored };
+  if (state.destroyed === true || state.closed === true || state.aborted === true) {
+    return { normal: false, error: new Error('body source closed before the chunk ended') };
+  }
+  return null;
+}
+
 /** What the reader actually retained while it read. TEST SEAM; production passes none. */
 export interface ChunkRetainedProbe {
   /** Called once, on settle, with exactly the buffers the reader is keeping. */
@@ -310,17 +341,53 @@ export function readBoundedChunk(
     source.on('end', onEnd);
     source.on('close', onClose);
     source.on('error', onError);
+
+    // ── Terminal events that already happened ────────────────────────────────
+    // Nothing above can be raced: this section is synchronous, so no event can
+    // fire between the registration and the state read below. A source whose
+    // `end`/`close`/`error` was emitted *before* this reader attached will never
+    // emit it again, so waiting here would wait forever — the source's own
+    // state settles it instead. The listeners are dropped by `settle` exactly as
+    // they are for an ordinary outcome, so an early settle adds no retention.
+    const prior = priorTerminalState(source);
+    if (prior === null) return;
+    if (prior.normal) settle(() => resolve({ bytes: owned.subarray(0, total), over: false }));
+    else settle(() => reject(prior.error));
   });
 }
 
 const closeQuietly = (fh: FileHandle | null | undefined): Promise<void> =>
   fh === null || fh === undefined ? Promise.resolve() : fh.close().catch(() => undefined);
 
+/**
+ * TEST SEAM — a hold point immediately **before** the body reader attaches to a
+ * request stream, taken inside the per-upload guard. It exists so a test can
+ * make a client's disconnect land first and prove the reader settles from the
+ * source's own terminal state instead of waiting for events that were already
+ * emitted. Production never assigns it; the suite sets and clears it around
+ * exactly one request. No `src/` file other than this one reads it.
+ */
+let beforeReadHold: (() => Promise<void>) | undefined;
+
+/** TEST SEAM: installs or clears the pre-read hold. Production passes none. */
+export function holdBodyReadsForTest(hold: (() => Promise<void>) | undefined): void {
+  beforeReadHold = hold;
+}
+
 /** "Not here" is a state, not an error: every caller below decides what it means. */
 async function lstatOrNull(path: string): Promise<Stats | null> {
   try {
     return await lstat(path);
-  } catch {
+  } catch (err) {
+    // ── Only a proven missing entry is `null` ─────────────────────────────────
+    // `ENOENT` says the parent was trusted and the entry is not there. Every
+    // other failure — `EIO`, `EACCES`, `ENOTDIR`, an untrusted parent — says
+    // *nothing* about the entry, and callers below must treat it as an error
+    // rather than as proof of absence: a stage cannot be unlinked, a marker
+    // cannot be released and a destination cannot be called absent on the
+    // strength of a stat that failed. The errno is mapped through the same
+    // sanitized table every other filesystem failure uses.
+    if (errnoOf(err) !== 'ENOENT') throw asUploadError(err);
     return null;
   }
 }
@@ -337,6 +404,15 @@ function isDbError(err: unknown): boolean {
   if (typeof err !== 'object' || err === null || !('code' in err)) return false;
   const code: unknown = (err as { code: unknown }).code;
   return typeof code === 'string' && code.startsWith('SQLITE_');
+}
+
+/**
+ * A job that is over: it will never publish, write or claim anything itself
+ * again, so any staging file under its name that carries no identity marker
+ * is evidence the journal does not own — charged and counted, never adopted.
+ */
+function isTerminalState(state: UploadState): boolean {
+  return state === 'committed' || state === 'aborted' || state === 'expired';
 }
 
 /** A strong validator in exactly the shape `FilesService` produces. */
@@ -451,6 +527,18 @@ export interface UploadsServiceOptions {
    * none and no `src/` file reads it.
    */
   readonly failRecoveryDestDirFsync?: boolean | undefined;
+  /**
+   * TEST SEAMS — make one `lstat` fail *as the volume would* (`EIO`) while the
+   * staging parent stays usable, so a test can prove that an **uncertain** stat
+   * is never read as "the entry is absent". Deterministic and independent of
+   * file permissions, so it behaves the same for root. Production passes none
+   * and no `src/` file reads them.
+   *
+   * - `failStageLstat`: every staging-file stat fails.
+   * - `failTargetLstat`: every destination stat fails.
+   */
+  readonly failStageLstat?: boolean | undefined;
+  readonly failTargetLstat?: boolean | undefined;
 }
 
 export interface CreateResult {
@@ -508,6 +596,8 @@ export class UploadsService {
   readonly #holdFinalizeAfterIntent: (() => Promise<void>) | undefined;
   readonly #holdFinalizeAfterLink: (() => Promise<void>) | undefined;
   readonly #failRecoveryDestDirFsync: boolean;
+  readonly #failStageLstat: boolean;
+  readonly #failTargetLstat: boolean;
   /** Upload ids with an append/finalize/abort/create-stage running right now. */
   readonly #busy = new Set<string>();
   /**
@@ -546,6 +636,8 @@ export class UploadsService {
     this.#holdFinalizeAfterIntent = opts.holdFinalizeAfterIntent;
     this.#holdFinalizeAfterLink = opts.holdFinalizeAfterLink;
     this.#failRecoveryDestDirFsync = opts.failRecoveryDestDirFsync ?? false;
+    this.#failStageLstat = opts.failStageLstat ?? false;
+    this.#failTargetLstat = opts.failTargetLstat ?? false;
   }
 
   /** Uploads this process is mid-operation on. Cleared on close; state is not. */
@@ -700,6 +792,20 @@ export class UploadsService {
     return join(await this.#stageDir(row.project_uuid), `${row.id}.part`);
   }
 
+  /**
+   * The one stat every decision below is allowed to make: `null` only for a
+   * *proven* missing entry, an error for anything the volume would not vouch
+   * for. `kind` selects which TEST SEAM may inject that failure.
+   */
+  async #lstatOrNull(path: string, kind: 'stage' | 'destination'): Promise<Stats | null> {
+    if (kind === 'stage' ? this.#failStageLstat : this.#failTargetLstat) {
+      const err = new Error('injected lstat failure') as NodeJS.ErrnoException;
+      err.code = 'EIO';
+      throw asUploadError(err);
+    }
+    return lstatOrNull(path);
+  }
+
   // ── Views ───────────────────────────────────────────────────────────────────
 
   #view(row: UploadRow, includeId: boolean, etag: string | null): UploadView {
@@ -764,7 +870,10 @@ export class UploadsService {
             // A key whose job has passed its TTL is answered as the retired job
             // it is, not replayed into life.
             const aged = await this.#expireIfDue(current);
-            const reconciled = await this.#reconcileLocked(aged);
+            // A job interrupted before its staging identity was published is
+            // recovered or retired here — never replayed into a READY answer.
+            const ready = await this.#readyLocked(aged);
+            const reconciled = await this.#reconcileLocked(ready);
             return { view: this.#view(reconciled.row, true, reconciled.etag), created: false };
           });
         }
@@ -905,8 +1014,9 @@ export class UploadsService {
     // What this project still has reserved: its live jobs, plus any terminal
     // job whose stage file survived its cleanup — those bytes are really still
     // on the volume — plus `.part` files in the staging directory that no row
-    // accounts for at all. A budget that ignored retained evidence would admit
-    // jobs the disk cannot hold.
+    // accounts for at all, and unowned evidence under a finished row's name
+    // that its job never claimed. A budget that ignored retained evidence
+    // would admit jobs the disk cannot hold.
     const project = this.#db.prepare(
       `SELECT COUNT(*) AS c, COALESCE(SUM(bytes), 0) AS b FROM uploads
         WHERE project_uuid = ?
@@ -991,10 +1101,13 @@ export class UploadsService {
    * entry is ever followed, recursed into, or deleted.
    *
    * An entry is an *orphan* when no journal row claims it — a `.part` whose
-   * id has no row, or any unexpected regular file that is nonetheless holding
-   * bytes in the trusted staging area. Both are charged by their real `lstat`
-   * size; only a well-formed `.part` id also consumes one count slot, because
-   * an unnamed stray file is storage to account for, not a job to admit.
+   * id has no row, a finished row that never published an identity for the
+   * file sitting under its name, or any unexpected regular file that is
+   * nonetheless holding bytes in the trusted staging area. All are charged by
+   * their real `lstat` size; only a `.part` whose id has no row at all also
+   * consumes one count slot, because an unnamed stray file is storage to
+   * account for, not a job to admit — and a retired job's evidence is storage
+   * too, but it is not a job either.
    */
   #orphanInventory(): {
     global: { count: number; bytes: number };
@@ -1022,13 +1135,21 @@ export class UploadsService {
           charge.count += 1;
           continue;
         }
+        const terminal = isTerminalState(row.state);
+        if (terminal && row.stage_ino === null) {
+          // Unowned evidence: a finished job whose stage never got an identity
+          // marker, so nothing in the journal claims the file now sitting
+          // under its name. The bytes are really on the volume — charged by
+          // real size, conservatively, exactly like a row-less `.part`. No job
+          // slot is taken: the journal already knows that job is over, it is
+          // the storage that is unaccounted for.
+          charge.bytes += entry.bytes;
+          continue;
+        }
         // Claimed. A retained (terminal, stage still on disk) row may be holding
         // more bytes than it declared; charge only that excess, since the
         // reservation query already charged the declared figure.
-        const retained =
-          (row.state === 'committed' || row.state === 'aborted' || row.state === 'expired') &&
-          row.stage_ino !== null;
-        if (retained && entry.bytes > row.bytes) charge.bytes += entry.bytes - row.bytes;
+        if (terminal && entry.bytes > row.bytes) charge.bytes += entry.bytes - row.bytes;
       }
       perProject.set(project.projectUuid, charge);
       global.count += charge.count;
@@ -1061,7 +1182,8 @@ export class UploadsService {
       return this.#locked(input.uploadId, async (): Promise<UploadView> => {
         const current = this.#require(input.projectUuid, input.sessionId, input.uploadId);
         const aged = await this.#expireIfDue(current);
-        const { row: reconciled, etag } = await this.#reconcileLocked(aged);
+        const ready = await this.#readyLocked(aged);
+        const { row: reconciled, etag } = await this.#reconcileLocked(ready);
         return this.#view(reconciled, false, etag);
       });
     });
@@ -1208,8 +1330,25 @@ export class UploadsService {
     } catch {
       return { row: this.#quarantine(row, 'stage_unreachable'), etag: null };
     }
-    const stageStat = await lstatOrNull(stage);
-    const destStat = await lstatOrNull(target);
+    let stageStat: Stats | null;
+    let destStat: Stats | null;
+    try {
+      stageStat = await this.#lstatOrNull(stage, 'stage');
+      destStat = await this.#lstatOrNull(target, 'destination');
+    } catch (err) {
+      // ── An uncertain stat is not an absent entry ───────────────────────────
+      // `EIO`/`EACCES`/`ENOTDIR` on either side proves nothing: the row is left
+      // exactly as it was — never reset to `open`, never committed, never
+      // audited — with its evidence on disk for the next pass. The log carries
+      // ids and an errno, never a path.
+      this.#log({
+        message: 'upload recovery could not inspect the staging filesystem',
+        uploadId: row.id,
+        projectUuid: row.project_uuid,
+        errno: errnoOf(err) ?? 'unknown',
+      });
+      return { row: this.#reload(row.id), etag: null };
+    }
 
     if (destStat === null) {
       // ── Uncommitted recovery: the link never landed ──────────────────────────
@@ -1286,6 +1425,126 @@ export class UploadsService {
     if (stageStat === null || row.stage_dev === null || row.stage_ino === null) return false;
     if (!stageStat.isFile()) return false;
     return stageStat.dev === row.stage_dev && stageStat.ino === row.stage_ino;
+  }
+
+  // ── Interrupted initialization is never an ordinary open job ────────────────
+
+  /**
+   * `#reserve` persists `state='open'` *before* a stage exists, so a process
+   * that dies inside {@link #openJob} leaves a row that says "open" while
+   * holding no staging identity at all. Those locks are memory-only, so after a
+   * restart nothing stops a replay, a status or an append from answering that
+   * row as a ready job it cannot be. This is the one guard that does stop it:
+   * the **same per-upload guard**, a re-read of the durable row inside it, and a
+   * readiness check on the durable evidence — never on the row merely existing.
+   *
+   * A row that already carries its identity is READY by construction: the
+   * identity is written only after the stage was created exclusively, fsync'd
+   * and named durably, and it is never cleared while the job is open. A row
+   * without it runs the recovery policy below and is refused unless that policy
+   * re-established ownership.
+   */
+  async #readyLocked(row: UploadRow): Promise<UploadRow> {
+    if (row.state !== 'open') return row;
+    if (row.stage_dev !== null && row.stage_ino !== null) return row;
+    return (await this.#recoverOpenLocked(row)) ?? this.#reload(row.id);
+  }
+
+  /**
+   * ── The minimal safe policy for an interrupted `open` job ──────────────────
+   *
+   * **Recover only by re-creating, exclusively, a stage this process owns and
+   * publishes durably in the same order create does.** Never adopt a `.part`
+   * file by name or by hash: one whose identity was never recorded cannot be
+   * proven to belong to this journal, so it is left on disk and stays charged as
+   * an orphan. Never overwrite a destination, never zero-fill a prefix the
+   * client was told was durable, never answer a job that cannot accept its
+   * first chunk.
+   *
+   * - `received > 0` (or a ledger row without it) — acknowledged bytes exist and
+   *   their stage identity does not. Nothing can be proven, so the job is
+   *   **retired**: refused, with its accounting honest and a new `requestId`
+   *   required.
+   * - stage already present but unowned — retired, evidence preserved.
+   * - stage absent and `received === 0` — the only recoverable case: re-create
+   *   it with `O_CREAT|O_EXCL`, record the identity it really has, fsync the
+   *   file and the directory, and only then answer READY.
+   *
+   * Terminal, never "open": a retired job answers the ordinary terminal view
+   * (`aborted`) to a replay or a status, and `conflict` to an append — so a
+   * client is never told to resume something that cannot be resumed.
+   */
+  async #recoverOpenLocked(row: UploadRow): Promise<UploadRow | null> {
+    if (row.state !== 'open') return null;
+    if (row.received !== 0) {
+      return this.#retireIncomplete(row, 'acknowledged_prefix_without_identity');
+    }
+    if (this.#chunks(row.id).length !== 0) {
+      return this.#retireIncomplete(row, 'ledger_without_identity');
+    }
+    let stage: string;
+    let stageDir: string;
+    try {
+      stage = await this.#stagePath(row);
+      stageDir = await this.#stageDir(row.project_uuid);
+    } catch {
+      return this.#retireIncomplete(row, 'stage_unreachable');
+    }
+    const existing = await this.#lstatOrNull(stage, 'stage').catch(() => undefined);
+    if (existing === undefined) return this.#retireIncomplete(row, 'stage_unstatable');
+    if (existing !== null) return this.#retireIncomplete(row, 'stage_unowned');
+
+    let fh: FileHandle | null = null;
+    let owned = false;
+    try {
+      fh = await open(
+        stage,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        STAGE_FILE_MODE,
+      );
+      owned = true; // this call made the name, so only this call may remove it
+      const created = await fh.stat();
+      if (!created.isFile() || created.nlink !== 1) throw new UploadError('io_failed');
+      await fh.sync();
+      await fsyncDir(stageDir);
+      // Publication last, exactly as `#openJob` does it: a row that names an
+      // inode the volume has already made durable can never promise bytes the
+      // disk does not have.
+      this.#db
+        .prepare('UPDATE uploads SET stage_dev = ?, stage_ino = ?, updated_at = ? WHERE id = ?')
+        .run(created.dev, created.ino, isoFrom(this.#clock.now()), row.id);
+      return this.#reload(row.id);
+    } catch {
+      await closeQuietly(fh);
+      fh = null;
+      // Only a name this call really created is this call's to remove — never
+      // one that merely appeared under it — and the removal is fsync'd; a
+      // failure leaves an orphan every later pass charges rather than a name
+      // this journal would claim without proof.
+      if (owned) {
+        try {
+          await unlink(stage);
+          await fsyncDir(stageDir);
+        } catch {
+          /* nothing here may be claimed: the evidence stays and stays charged */
+        }
+      }
+      return this.#retireIncomplete(row, 'stage_recreation_failed');
+    } finally {
+      await closeQuietly(fh);
+    }
+  }
+
+  /** Fails an interrupted job closed, as a terminal job, with its evidence intact. */
+  #retireIncomplete(row: UploadRow, reason: string): null {
+    this.#setState(row, 'aborted', isoFrom(this.#clock.now()));
+    this.#log({
+      message: 'upload job retired: its initialization was interrupted',
+      uploadId: row.id,
+      projectUuid: row.project_uuid,
+      reason,
+    });
+    return null;
   }
 
   /**
@@ -1409,7 +1668,21 @@ export class UploadsService {
     if (row.stage_dev === null || row.stage_ino === null) return { row, etag: row.etag };
 
     const stage = await this.#stagePath(row);
-    const stageStat = await lstatOrNull(stage);
+    let stageStat: Stats | null;
+    try {
+      stageStat = await this.#lstatOrNull(stage, 'stage');
+    } catch (err) {
+      // An uncertain stat is not a proven absence: no unlink, no marker release,
+      // no etag — the charge and the evidence stay until a stat really proves
+      // the name is gone.
+      this.#log({
+        message: 'committed upload staging cleanup could not inspect the staging filesystem',
+        uploadId: row.id,
+        projectUuid: row.project_uuid,
+        errno: errnoOf(err) ?? 'unknown',
+      });
+      return { row, etag: null };
+    }
     if (stageStat === null) {
       // ── Already absent ──────────────────────────────────────────────────────
       // A prior unlink may have removed the name but crashed before its
@@ -1493,7 +1766,18 @@ export class UploadsService {
     } catch {
       return false;
     }
-    const st = await lstatOrNull(stage);
+    const st = await this.#lstatOrNull(stage, 'stage').catch((err: unknown) => {
+      // Uncertain, therefore not absent: the terminal row keeps its
+      // retained-storage marker and its charge, and the retry happens later.
+      this.#log({
+        message: 'terminal upload staging cleanup could not inspect the staging filesystem',
+        uploadId: row.id,
+        projectUuid: row.project_uuid,
+        errno: errnoOf(err) ?? 'unknown',
+      });
+      return undefined;
+    });
+    if (st === undefined) return false;
     if (st === null) {
       // Already gone — but a prior unlink that crashed before its directory
       // fsync would leave the removal non-durable, so the directory is fsync'd
@@ -1572,6 +1856,7 @@ export class UploadsService {
     source: NodeJS.ReadableStream,
     limit: number,
   ): Promise<{ bytes: Buffer; over: boolean }> {
+    await beforeReadHold?.();
     return readBoundedChunk(source, limit);
   }
 
@@ -1745,7 +2030,11 @@ export class UploadsService {
         const declared = this.#declaredLength(input.declaredLength);
         if (declared !== null && declared > this.#chunkBytes) throw new UploadError('too_large');
 
-        const row = await this.#expireIfDue(this.#require(input.projectUuid, input.sessionId, input.uploadId));
+        let row = await this.#expireIfDue(this.#require(input.projectUuid, input.sessionId, input.uploadId));
+        // A job interrupted before its staging identity was published cannot
+        // own a chunk: it is recovered to a genuinely READY job or retired to a
+        // terminal one, and the state machine below answers it accordingly.
+        row = await this.#readyLocked(row);
         if (row.recovery === 'unknown') throw new UploadError('conflict');
         if (row.state === 'committed') throw new UploadError('conflict');
         if (row.state === 'finalizing') throw new UploadError('conflict');
@@ -1999,16 +2288,28 @@ export class UploadsService {
    */
   async reconcileAll(): Promise<void> {
     const rows = this.#db
-      .prepare("SELECT id FROM uploads WHERE state = 'finalizing'")
+      .prepare(
+        "SELECT id FROM uploads WHERE state = 'finalizing' OR (state = 'open' AND stage_ino IS NULL)",
+      )
       .all() as Array<{ id: string }>;
     for (const { id } of rows) {
       try {
         const row = this.#reload(id);
-        if (row.state !== 'finalizing') continue;
+        if (row.state !== 'finalizing' && row.state !== 'open') continue;
         // One guard per row, and the private locked implementation inside it —
         // the guard is deliberately not reentrant, so calling the public
         // `reconcile` here would nest `#locked` and always throw `conflict`.
-        await this.#locked(row.id, () => this.#reconcileLocked(this.#reload(id)));
+        // An `open` row with no staging identity is a create that was
+        // interrupted before its stage was published: it is recovered or
+        // retired here, at boot, so no later replay can answer it as READY.
+        await this.#locked(row.id, async () => {
+          const current = this.#reload(id);
+          if (current.state === 'open') {
+            await this.#readyLocked(current);
+            return;
+          }
+          await this.#reconcileLocked(current);
+        });
       } catch (err) {
         // A *systemic* database failure is re-thrown: the journal is unusable,
         // so reporting a clean boot while its state is unreadable would hide
@@ -2178,8 +2479,17 @@ export class UploadsService {
         if (!name.endsWith('.part')) continue;
         const uploadId = name.slice(0, -'.part'.length);
         if (!UploadsService.isValidId(uploadId)) continue;
-        const row = this.#db.prepare('SELECT 1 FROM uploads WHERE id = ?').get(uploadId);
-        if (row === undefined) orphanStages += 1;
+        const row = this.#db.prepare('SELECT state, stage_ino FROM uploads WHERE id = ?').get(uploadId) as
+          | { state: UploadState; stage_ino: number | null }
+          | undefined;
+        // Unclaimed evidence: no row at all, or a finished row that never
+        // published an identity for the file under its name. Neither is the
+        // journal's to touch — the sweep counts the bytes nobody may adopt or
+        // delete so an operator can see them, and charges them everywhere the
+        // budget asks what the volume is really holding.
+        const claimed =
+          row !== undefined && !(isTerminalState(row.state) && row.stage_ino === null);
+        if (!claimed) orphanStages += 1;
       }
     }
 

@@ -1054,3 +1054,85 @@ describe('every body-refusing path answers, closes, and leaks no oracle (P6b2g)'
     expect(probe.status, probe.raw).toBe(200);
   });
 });
+
+// ── a disconnect before the service reader starts (P6b2h) ────────────────────
+//
+// Residual 1 over the real wire: the terminal events of a request body can be
+// emitted *before* `readBoundedChunk` ever attaches — a listener added after
+// `close`/`aborted` will never be called — and a reader that waits for them
+// anyway waits forever, holding the per-upload guard with it. The hold seam
+// below is what makes that window deterministic: the service parks inside the
+// guard, immediately before the reader attaches, and only then does the client
+// disappear. The seam is taken and cleared around this one request.
+
+describe('a disconnect before the service reader starts (P6b2h)', () => {
+  it('settles without a permanent busy lock or pending handler, advances nothing, and the server keeps serving', async () => {
+    const mod = (await import('../../src/server/services/uploads.service.js')) as {
+      holdBodyReadsForTest?: (hold: (() => Promise<void>) | undefined) => void;
+    };
+    const hold = mod.holdBodyReadsForTest;
+    expect(typeof hold, 'the deterministic pre-read hold is what makes this window reachable').toBe('function');
+    if (hold === undefined) throw new Error('the pre-read hold seam is missing');
+    const setHold = hold;
+
+    const body = Buffer.alloc(64, 0x68);
+    const { uploadId } = (await create('disconnect-before-read.bin', body.length)).json() as { uploadId: string };
+    const origin = await listenLoopback(ctx.app);
+    const target = new URL(origin);
+
+    let release: (() => void) | undefined;
+    let reachedHold = false;
+    setHold(() => {
+      reachedHold = true;
+      return new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
+    try {
+      const socket = connect(Number(target.port), target.hostname);
+      socket.on('error', () => {
+        /* the client vanishing is the point of this test */
+      });
+      await new Promise<void>((resolve) => socket.on('connect', () => resolve()));
+      socket.write(chunkHead(origin, uploadId, 0, { chunked: true }, sha(body)));
+      socket.write(`20\r\n${body.subarray(0, 32).toString('latin1')}\r\n`); // a third of the chunk
+
+      const deadline = Date.now() + 4000;
+      while (!reachedHold && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+      expect(reachedHold, 'the service must reach the pre-read hold').toBe(true);
+
+      // The client is gone before a single body byte was read by the service.
+      socket.destroy();
+      await new Promise((r) => setTimeout(r, 100)); // let the close reach the server
+      release?.(); // the hold was reached above, so this always resolves the reader
+    } finally {
+      setHold(undefined);
+      release?.();
+    }
+
+    // The abandoned request advanced nothing: no acknowledged prefix, no file.
+    expect((await journalOf(uploadId)).received, 'no chunk was acknowledged').toBe(0);
+    expect(existsSync(join(ctx.dataDir, 'projects', project.uuid, 'workspace', 'disconnect-before-read.bin'))).toBe(false);
+
+    // And it left nothing behind: the per-upload guard was released, so a
+    // follow-on request is not refused forever. A guard that never cleared would
+    // answer 409 until this bounded retry gave up.
+    const follow = await chunkWhenSettled(uploadId, 0, body, 4000);
+    expect(follow.statusCode, follow.body).toBe(200);
+    expect((await journalOf(uploadId)).received).toBe(body.length);
+
+    const done = await finalize(uploadId);
+    expect(done.statusCode, done.body).toBe(200);
+    expect(existsSync(join(ctx.dataDir, 'projects', project.uuid, 'workspace', 'disconnect-before-read.bin'))).toBe(true);
+
+    // Exactly one commit, from the follow-on request and from nothing else.
+    const audit = await ctx.inject({
+      method: 'GET',
+      url: ctx.url('/api/audit?limit=50'),
+      cookies: cookieOf(account.cookie),
+    });
+    const uploaded = (audit.json() as { entries: { event: string; meta: Record<string, unknown> }[] }).entries
+      .filter((e) => e.event === 'file.uploaded' && e.meta.path === 'disconnect-before-read.bin');
+    expect(uploaded.length, 'exactly one file.uploaded row').toBe(1);
+  });
+});

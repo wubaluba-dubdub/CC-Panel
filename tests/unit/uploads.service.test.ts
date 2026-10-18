@@ -10,6 +10,7 @@
  * codes, the `?offset=`/`X-Upload-Sha256` frame). This file carries the state machine.
  */
 import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { chmodSync, lstatSync, linkSync, mkdtempSync, mkdirSync, renameSync, rmSync, existsSync, readFileSync, statSync, symlinkSync, truncateSync, writeFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,6 +34,7 @@ import {
   type UploadErrorCode,
 } from '../../src/server/services/uploads.service.js';
 import { FakeClock } from '../helpers/fake-clock.js';
+import { isoFrom } from '../../src/server/utils/clock.js';
 
 const KEY = Buffer.from('u'.repeat(32)).toString('base64');
 const CHUNK = 64; // small chunks so multi-chunk paths are easy to drive
@@ -1656,5 +1658,406 @@ describe('J · recovery answers only from proven identity and proven durability'
     expect((reconcileErr as { code?: unknown }).code).toMatch(/^SQLITE_/);
 
     db.exec('ALTER TABLE uploads_hidden RENAME TO uploads');
+  });
+});
+
+// ── P6b2h regressions: terminal events that already happened, an uncertain
+// stat, and a create interrupted before its stage was published ──────────────
+//
+// Each group is written against the invariant, never against the buggy
+// behaviour. The bounded probes exist so a reader that never settles FAILS the
+// test instead of hanging it; they are observation windows, never deadlines.
+
+/** Fails a promise that has not settled inside `ms`. A test timer, never a product one. */
+async function bounded<T>(p: Promise<T>, ms = 500): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`still pending after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The retained-storage marker: non-null means "these bytes may still be on the volume". */
+function markerOf(id: string): number | null {
+  return (db.prepare('SELECT stage_ino FROM uploads WHERE id = ?').get(id) as { stage_ino: number | null }).stage_ino;
+}
+
+describe('K · a source whose terminal events happened before the reader (P6b2h)', () => {
+  it('answers a source that already ended normally with an empty read, not a pending promise', async () => {
+    const src = Readable.from([Buffer.from('done')]);
+    for await (const chunk of src) {
+      /* 'end' has now fired; a listener attached later will never see it again */
+      void chunk;
+    }
+    expect(src.readableEnded, 'the terminal event really did happen first').toBe(true);
+    expect(src.destroyed).toBe(true);
+
+    const res = await bounded(readBoundedChunk(src, CHUNK));
+    expect(res.over).toBe(false);
+    expect(res.bytes.length, 'nothing is left to read; the caller judges that against the chunk').toBe(0);
+  });
+
+  it('rejects a source destroyed before its end ever fired', async () => {
+    const src = new Readable({ read() {} });
+    src.destroy();
+    await once(src, 'close');
+    expect(src.readableEnded).toBe(false);
+    expect(src.destroyed).toBe(true);
+
+    await expect(bounded(readBoundedChunk(src, CHUNK))).rejects.toThrow(/closed before the chunk ended/);
+  });
+
+  it('rejects an aborted, IncomingMessage-style source with the error it recorded', async () => {
+    const src = new Readable({ read() {} });
+    src.on('error', () => {
+      /* the stream records its own error; nothing here may take the process down */
+    });
+    src.push(Buffer.alloc(CHUNK - 1, 0x61)); // bytes that arrived before the client vanished
+    src.destroy(Object.assign(new Error('aborted'), { code: 'ECONNRESET' }));
+    // A plain promise: `events.once` would also listen for 'error' and reject
+    // with it, which is not what this case is about.
+    await new Promise<void>((resolve) => src.on('close', () => resolve()));
+    expect(src.readableEnded).toBe(false);
+    expect(String(src.errored)).toContain('aborted');
+
+    // The recorded error is what rejects — never a short but "valid" body built
+    // from the partial bytes that were still buffered.
+    await expect(bounded(readBoundedChunk(src, CHUNK))).rejects.toThrow(/aborted/);
+  });
+
+  it('still settles a terminal event that arrives after registration', async () => {
+    const src = new PassThrough();
+    const reading = bounded(readBoundedChunk(src, CHUNK));
+    src.destroy();
+    await expect(reading).rejects.toThrow(/closed before the chunk ended/);
+  });
+
+  it('a late error after an overflow is still swallowed, with no reader listener left behind', async () => {
+    const src = new PassThrough();
+    const payload = Buffer.alloc(CHUNK + 1, 0x42);
+    const done = bounded(readBoundedChunk(src, CHUNK));
+    src.write(payload);
+    const res = await done;
+    expect(res.over).toBe(true);
+    expect(res.bytes.equals(payload)).toBe(true);
+    expect(src.listenerCount('data')).toBe(0);
+    expect(src.listenerCount('end')).toBe(0);
+    expect(src.listenerCount('close')).toBe(0);
+    expect(src.listenerCount('error'), 'only the closure-free swallow survives').toBe(1);
+    expect(() => src.emit('error', new Error('late'))).not.toThrow();
+    src.destroy();
+  });
+});
+
+describe('L · an uncertain stat is never a proven absence (P6b2h)', () => {
+  it('a committed cleanup-pending stage whose stat fails keeps its marker, its file and its charge; a clean retry completes it', async () => {
+    const id = await stageFile('uncertain-cleanup.bin');
+    const crashing = build({ failBeforeStageUnlink: true });
+    await expectCode(() => crashing.finalize({ projectUuid, sessionId: SESSION, uploadId: id }), 'io_failed');
+    expect(stateOf(id)).toBe('committed');
+    const stage = stagePath(id);
+    expect(existsSync(stage)).toBe(true);
+    const etag = `"sha256-${sha(STAGE_CONTENT)}"`;
+
+    // The staging parent is healthy and a directory fsync would succeed, so the
+    // ONLY thing that could say "the name is gone" is the stat that failed.
+    const blocked = build({ failStageLstat: true });
+    const view = await blocked.status({ projectUuid, sessionId: SESSION, uploadId: id });
+    expect(view.state).toBe('committed');
+    expect(view.etag, 'no result is claimed from an uncertain stat').toBeUndefined();
+    expect(existsSync(stage), 'the evidence is untouched').toBe(true);
+    expect(markerOf(id), 'the retained-storage charge stays').not.toBeNull();
+    expect(auditRowsFor('uncertain-cleanup.bin'), 'the commit was audited once, before the fault').toBe(1);
+
+    const fresh = build();
+    const done = await fresh.status({ projectUuid, sessionId: SESSION, uploadId: id });
+    expect(done.etag).toBe(etag);
+    expect(existsSync(stage), 'a stat that really proves absence lets the cleanup land').toBe(false);
+    expect(markerOf(id)).toBeNull();
+  });
+
+  it('an aborted retained stage whose stat fails keeps its charge until a clean retry reclaims it', async () => {
+    const id = await open('uncertain-abort.bin', CHUNK);
+    const blocked = build({ failStageLstat: true });
+    await blocked.abort({ projectUuid, sessionId: SESSION, uploadId: id });
+    expect(stateOf(id)).toBe('aborted');
+    expect(existsSync(stagePath(id)), 'no unlink is attempted on an uncertain stat').toBe(true);
+    expect(markerOf(id)).not.toBeNull();
+
+    const fresh = build();
+    const swept = await fresh.sweep();
+    expect(swept.reclaimedStages).toBeGreaterThanOrEqual(1);
+    expect(existsSync(stagePath(id))).toBe(false);
+    expect(markerOf(id)).toBeNull();
+  });
+
+  it('a finalizing job whose destination stat fails is never reset to open, committed or audited, and other work continues', async () => {
+    const crashing = build({ failAfterLink: true });
+    const id = await stageFile('uncertain-dest.bin');
+    await expectCode(() => crashing.finalize({ projectUuid, sessionId: SESSION, uploadId: id }), 'io_failed');
+    expect(stateOf(id)).toBe('finalizing');
+
+    const blocked = build({ failTargetLstat: true });
+    await blocked.reconcileAll();
+    expect(stateOf(id), 'an uncertain destination is not an absent one').toBe('finalizing');
+    expect(recoveryOf(id), 'transient, so it stays retryable rather than quarantined').toBeNull();
+    expect(auditRowsFor('uncertain-dest.bin'), 'nothing was committed or audited').toBe(0);
+    expect(existsSync(join(store.workspaceDir(projectUuid), 'uncertain-dest.bin')), 'the destination is untouched').toBe(true);
+
+    // Unrelated work on the very same instance keeps progressing.
+    const other = await blocked.create({
+      projectUuid, sessionId: SESSION, path: 'uncertain-continue.bin', bytes: CHUNK, requestId: reqId(),
+    });
+    expect(other.created, 'an unrelated job still opens while one stat fails').toBe(true);
+    const body = Buffer.alloc(CHUNK, 0x63);
+    const continued = await blocked.appendChunk({
+      projectUuid, sessionId: SESSION, uploadId: other.view.uploadId!, offset: 0,
+      sha256: sha(body), source: stream(body), declaredLength: String(CHUNK),
+    });
+    expect(continued.received).toBe(CHUNK);
+
+    const fresh = build();
+    await fresh.reconcileAll();
+    expect(stateOf(id)).toBe('committed');
+    expect(auditRowsFor('uncertain-dest.bin')).toBe(1);
+  });
+
+  it('a genuinely missing stage is reclaimed once its staging directory is usable again', async () => {
+    const id = await open('genuine-missing.bin', CHUNK);
+    db.prepare(`UPDATE uploads SET state = 'aborted', terminal_at = ? WHERE id = ?`).run(isoFrom(clock.now()), id);
+    unlinkSync(stagePath(id)); // the name really is gone
+
+    const dir = store.uploadStageDir(projectUuid);
+    renameSync(dir, `${dir}.parked`);
+    writeFileSync(dir, 'not a directory'); // the parent is unusable: absence cannot be *proven*
+    try {
+      const blockedSweep = await build().sweep();
+      expect(blockedSweep.reclaimedStages, 'an unusable staging root proves nothing').toBe(0);
+      expect(markerOf(id), 'so the charge stays with the evidence').not.toBeNull();
+    } finally {
+      rmSync(dir, { force: true });
+      renameSync(`${dir}.parked`, dir);
+    }
+
+    const swept = await build().sweep();
+    expect(swept.reclaimedStages).toBeGreaterThanOrEqual(1);
+    expect(markerOf(id)).toBeNull();
+  });
+
+  it('a terminal row whose stage stat fails is never reaped', async () => {
+    const id = await open('uncertain-reap.bin', CHUNK);
+    const blocked = build({ failStageLstat: true });
+    await blocked.abort({ projectUuid, sessionId: SESSION, uploadId: id }); // stage retained
+    expect(existsSync(stagePath(id))).toBe(true);
+
+    clock.advance(UPLOAD_RETENTION_MS + 1);
+    const swept = await build({ failStageLstat: true }).sweep();
+    expect(swept.reaped, 'nothing is reaped on an uncertain stat').toBe(0);
+    expect(stateOf(id), 'the journal row survives with its evidence').toBe('aborted');
+
+    const clean = await build().sweep();
+    expect(clean.reaped).toBeGreaterThanOrEqual(1);
+    expect(existsSync(stagePath(id))).toBe(false);
+  });
+});
+
+describe('M · a create interrupted before its stage was published is never a ready job (P6b2h)', () => {
+  /** Exactly the durable row `#reserve` commits, before any stage exists. */
+  function reserveOpenRow(relative: string, bytes: number): { id: string; requestId: string } {
+    // The staging root exists on any volume a create has reached; make it so
+    // these fixtures are byte-identical to a real reservation.
+    mkdirSync(store.uploadStageDir(projectUuid), { recursive: true, mode: 0o700 });
+    const id = randomBytes(16).toString('base64url');
+    const requestId = reqId();
+    const now = isoFrom(clock.now());
+    db.prepare(
+      `INSERT INTO uploads (id, project_uuid, session_id, request_id, path, bytes, received,
+                            chunk_bytes, state, recovery, created_at, updated_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'open', NULL, ?, ?, ?)`,
+    ).run(id, projectUuid, SESSION, requestId, relative, bytes, CHUNK, now, now, isoFrom(clock.now() + UPLOAD_TTL_MS));
+    return { id, requestId };
+  }
+
+  /** Publishes a stage identity from the file really on disk, as `#openJob` does. */
+  function publishIdentity(id: string): void {
+    const st = lstatSync(stagePath(id));
+    db.prepare('UPDATE uploads SET stage_dev = ?, stage_ino = ? WHERE id = ?').run(st.dev, st.ino, id);
+  }
+
+  /** The acknowledged-prefix ledger row `#append` would have written. */
+  function recordChunk(id: string, body: Buffer): void {
+    db.prepare(
+      'INSERT INTO upload_chunks (upload_id, offset_bytes, length, sha256, accepted_at) VALUES (?, 0, ?, ?, ?)',
+    ).run(id, body.length, sha(body), isoFrom(clock.now()));
+    db.prepare('UPDATE uploads SET received = ? WHERE id = ?').run(body.length, id);
+  }
+
+  it('a reserved row with no stage is re-established as a job that really accepts its first chunk', async () => {
+    const { id, requestId } = reserveOpenRow('crash-reserved.bin', CHUNK);
+    expect(markerOf(id)).toBeNull();
+    expect(existsSync(stagePath(id)), 'nothing was staged yet').toBe(false);
+
+    // The service the crash destroyed is gone: this is a NEW instance over the
+    // same journal and the same volume, with fresh locks. Not a held live create.
+    const restarted = build();
+    const view = await restarted.status({ projectUuid, sessionId: SESSION, uploadId: id });
+    expect(view.state, 'no bytes were ever acknowledged, so the stage may be re-created').toBe('open');
+    expect(view.received).toBe(0);
+    expect(existsSync(stagePath(id)), 'exclusively, under a name this journal owns').toBe(true);
+    expect(markerOf(id), 'and only once the identity is published').not.toBeNull();
+
+    // "Ready" is proved, not asserted: the job accepts its first chunk and
+    // commits exactly once.
+    const body = Buffer.alloc(CHUNK, 0x62);
+    await restarted.appendChunk({
+      projectUuid, sessionId: SESSION, uploadId: id, offset: 0,
+      sha256: sha(body), source: stream(body), declaredLength: String(CHUNK),
+    });
+    const done = await restarted.finalize({ projectUuid, sessionId: SESSION, uploadId: id });
+    expect(done.etag).toBe(`"sha256-${sha(body)}"`);
+    expect(auditRowsFor('crash-reserved.bin')).toBe(1);
+    expect(readFileSync(join(store.workspaceDir(projectUuid), 'crash-reserved.bin')).equals(body)).toBe(true);
+
+    // The interrupted key converges on the same job — never a second row.
+    const replay = await restarted.create({
+      projectUuid, sessionId: SESSION, path: 'crash-reserved.bin', bytes: CHUNK, requestId,
+    });
+    expect(replay.created).toBe(false);
+    expect(replay.view.uploadId).toBe(id);
+    expect((db.prepare('SELECT COUNT(*) c FROM uploads').get() as { c: number }).c).toBe(1);
+
+    // A NEW key opens a separate job, and it works too.
+    const fresh = await restarted.create({
+      projectUuid, sessionId: SESSION, path: 'crash-reserved-next.bin', bytes: CHUNK, requestId: reqId(),
+    });
+    expect(fresh.created).toBe(true);
+    expect(fresh.view.uploadId).not.toBe(id);
+  });
+
+  it('a stage that exists without a published identity is preserved, charged and the job retired', async () => {
+    const { id } = reserveOpenRow('crash-unowned.bin', CHUNK);
+    const planted = Buffer.alloc(1030, 0x7a); // 1030 bytes nobody can prove are this journal's
+    writeFileSync(stagePath(id), planted); // bytes nobody can prove are this journal's
+
+    const restarted = build();
+    const view = await restarted.status({ projectUuid, sessionId: SESSION, uploadId: id });
+    expect(view.state).toBe('aborted');
+    expect(readFileSync(stagePath(id)).equals(planted), 'unowned evidence is preserved, never adopted').toBe(true);
+    expect(markerOf(id), 'and never claimed as this journal\'s own').toBeNull();
+
+    // Conservatively charged: the evidence bytes are really on the volume, so
+    // they really refuse admission. 1030 preserved + 1024 requested > 2048.
+    await expectCode(
+      () => restarted.create({ projectUuid, sessionId: SESSION, path: 'blocked-by-evidence.bin', bytes: 1024, requestId: reqId() }),
+      'conflict',
+    );
+    expect(
+      (db.prepare('SELECT COUNT(*) c FROM uploads WHERE path = ?').get('blocked-by-evidence.bin') as { c: number }).c,
+      'no job is admitted against storage the volume cannot honour',
+    ).toBe(0);
+
+    // Control: the same arithmetic 12 bytes lighter fits to the very ceiling —
+    // 1030 + 1018 = 2048 — so the refusal above was the preserved bytes.
+    const fits = await restarted.create({
+      projectUuid, sessionId: SESSION, path: 'fits-beside-evidence.bin', bytes: 1018, requestId: reqId(),
+    });
+    expect(fits.created, 'the charge is exactly the evidence, not a lock-out').toBe(true);
+
+    const swept = await restarted.sweep();
+    expect(swept.orphanStages, 'the preserved bytes are counted as an orphan').toBeGreaterThanOrEqual(1);
+    expect(readFileSync(stagePath(id)).equals(planted), 'and never swept away while charged').toBe(true);
+  });
+
+  it('an acknowledged prefix whose stage identity was never published is retired, never zero-filled', async () => {
+    const { id } = reserveOpenRow('crash-prefix.bin', CHUNK * 2);
+    const prefix = Buffer.alloc(CHUNK, 0x64);
+    writeFileSync(stagePath(id), prefix); // the bytes really on disk
+    recordChunk(id, prefix); // ...and the ledger that told the client they were durable
+
+    const restarted = build();
+    const view = await restarted.status({ projectUuid, sessionId: SESSION, uploadId: id });
+    expect(view.state).toBe('aborted');
+    expect(view.received, 'the acknowledged length is reported honestly').toBe(CHUNK);
+    expect(readFileSync(stagePath(id)).equals(prefix), 'the acknowledged bytes are never rewritten').toBe(true);
+
+    const next = Buffer.alloc(CHUNK, 0x65);
+    await expectCode(
+      () => restarted.appendChunk({
+        projectUuid, sessionId: SESSION, uploadId: id, offset: CHUNK,
+        sha256: sha(next), source: stream(next), declaredLength: String(CHUNK),
+      }),
+      'not_found',
+    );
+    expect(receivedOf(id)).toBe(CHUNK);
+    expect(chunkRows(id), 'no chunk is invented in place of the lost stage').toBe(1);
+    expect(auditRowsFor('crash-prefix.bin')).toBe(0);
+  });
+
+  it('a job interrupted after the identity was published is READY and continues to a proven commit', async () => {
+    const { id } = reserveOpenRow('crash-ready.bin', CHUNK);
+    writeFileSync(stagePath(id), Buffer.alloc(0)); // the empty stage the dying create had made
+    publishIdentity(id);
+
+    const restarted = build();
+    const view = await restarted.status({ projectUuid, sessionId: SESSION, uploadId: id });
+    expect(view.state, 'identity published means READY').toBe('open');
+    expect(view.received).toBe(0);
+
+    const body = Buffer.alloc(CHUNK, 0x66);
+    await restarted.appendChunk({
+      projectUuid, sessionId: SESSION, uploadId: id, offset: 0,
+      sha256: sha(body), source: stream(body), declaredLength: String(CHUNK),
+    });
+    expect(receivedOf(id)).toBe(CHUNK);
+    const done = await restarted.finalize({ projectUuid, sessionId: SESSION, uploadId: id });
+    expect(done.etag).toBe(`"sha256-${sha(body)}"`);
+    expect(auditRowsFor('crash-ready.bin')).toBe(1);
+    expect(readFileSync(join(store.workspaceDir(projectUuid), 'crash-ready.bin')).equals(body)).toBe(true);
+  });
+
+  it('boot recovery retires the interrupted rows and leaves the ready one usable', async () => {
+    const reserved = reserveOpenRow('boot-reserved.bin', CHUNK);
+    const unowned = reserveOpenRow('boot-unowned.bin', CHUNK);
+    writeFileSync(stagePath(unowned.id), Buffer.alloc(CHUNK, 0x7a));
+    const ready = reserveOpenRow('boot-ready.bin', CHUNK);
+    writeFileSync(stagePath(ready.id), Buffer.alloc(0));
+    publishIdentity(ready.id);
+
+    const restarted = build();
+    await restarted.reconcileAll();
+    expect(stateOf(reserved.id), 'no bytes were acknowledged: re-created, not refused').toBe('open');
+    expect(markerOf(reserved.id), 'with an identity this process published').not.toBeNull();
+    expect(stateOf(unowned.id), 'evidence that cannot be owned is retired').toBe('aborted');
+    expect(existsSync(stagePath(unowned.id)), 'and preserved for an operator').toBe(true);
+    expect(stateOf(ready.id), 'a READY job is untouched by boot recovery').toBe('open');
+    expect((await restarted.status({ projectUuid, sessionId: SESSION, uploadId: ready.id })).state).toBe('open');
+  });
+
+  it('a conflicting retry of a retired key is still a conflict, and the retirement is terminal', async () => {
+    const { id, requestId } = reserveOpenRow('terminal-retry.bin', CHUNK);
+    writeFileSync(stagePath(id), Buffer.alloc(CHUNK, 0x7a)); // evidence nobody can prove is ours
+    const restarted = build();
+    await restarted.status({ projectUuid, sessionId: SESSION, uploadId: id }); // retires it
+    expect(stateOf(id)).toBe('aborted');
+
+    // Different immutable metadata under the same key is not a retry of anything.
+    await expectCode(
+      () => restarted.create({ projectUuid, sessionId: SESSION, path: 'terminal-retry.bin', bytes: CHUNK + 1, requestId }),
+      'conflict',
+    );
+    // The same metadata keeps answering the terminal view, idempotently.
+    const replay = await restarted.create({
+      projectUuid, sessionId: SESSION, path: 'terminal-retry.bin', bytes: CHUNK, requestId,
+    });
+    expect(replay.created).toBe(false);
+    expect(replay.view.state).toBe('aborted');
+    expect(stateOf(id)).toBe('aborted');
+    expect((db.prepare('SELECT COUNT(*) c FROM uploads').get() as { c: number }).c, 'no duplicate row').toBe(1);
   });
 });
