@@ -1,7 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { BODY_LIMIT_BYTES, REQUEST_TIMEOUT_MS } from '../../src/server/app.js';
+import {
+  BODY_LIMIT_BYTES,
+  HEADER_RECEIVE_TIMEOUT_MS,
+  HTTP_REQUEST_RECEIVE_TIMEOUT_MS,
+  REQUEST_TIMEOUT_MS,
+  UPLOAD_INACTIVITY_TIMEOUT_MS,
+} from '../../src/server/app.js';
 import { DELAYED_AUTH_PATHS, RateLimiter } from '../../src/server/plugins/rate-limit.js';
 import { MAX_DELAY_MS } from '../../src/server/services/auth-delay.service.js';
 import { TokenBucket } from '../../src/server/utils/token-bucket.js';
@@ -244,16 +250,24 @@ describe('M1.5 — rate limiting without an address', () => {
     });
 
     it('bounds how long a client may take to deliver a request', async () => {
-      // Read off the running server, not off the constant, because a `requestTimeout`
-      // that never reached Fastify's options is exactly the failure this catches.
+      // Read the four receive-timeout numbers off the running server, not off
+      // the constants, because a value that never reached Fastify's options is
+      // exactly the failure this catches. The default test harness now inherits
+      // the REAL buildServer defaults: a 300 s native entire-request ceiling,
+      // a 30 s native header guard, and the 30 s application-level ordinary and
+      // inactivity budgets.
       ctx = await createAuthTestServer();
-      expect(ctx.app.server.requestTimeout).toBe(REQUEST_TIMEOUT_MS);
+      expect(ctx.app.server.requestTimeout).toBe(HTTP_REQUEST_RECEIVE_TIMEOUT_MS);
+      expect(ctx.app.server.headersTimeout).toBe(HEADER_RECEIVE_TIMEOUT_MS);
+      expect(ctx.app.bodyTimeouts.ordinaryMs).toBe(REQUEST_TIMEOUT_MS);
+      expect(ctx.app.bodyTimeouts.inactivityMs).toBe(UPLOAD_INACTIVITY_TIMEOUT_MS);
       expect(ctx.app.initialConfig.bodyLimit).toBe(BODY_LIMIT_BYTES);
 
       // It bounds *receipt* of a request, not the handler, which is what makes it
       // safe to set at all: a failed login pads its response by up to MAX_DELAY_MS
       // from inside the handler, and a timeout that counted handler time would cut
-      // every slow-path login off at the knees.
+      // every slow-path login off at the knees. The ordinary body budget is what
+      // polices receipt, and it is at least the login padding.
       expect(REQUEST_TIMEOUT_MS).toBeGreaterThanOrEqual(MAX_DELAY_MS);
     });
   });

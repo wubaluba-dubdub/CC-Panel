@@ -780,15 +780,16 @@ describe('the eight file routes', () => {
   // ── receive timeouts (M2.3 P6c1: 30 s ordinary protection, effective) ─────
   it('the ordinary receive budget is 30 s, and a stalled legacy upload is cut by it', async () => {
     // Shipped configuration, read off the running server rather than the
-    // constant: the native guard a test server pins to the historical 30 s,
-    // the header guard set directly on the Node server, and the two
-    // application-level budgets every request is armed with.
+    // constant: the native entire-request ceiling, the header guard set directly
+    // on the Node server, and the two application-level budgets every request is
+    // armed with. A default test server now inherits the REAL buildServer
+    // defaults — no implicit native 30 s pin.
     expect(REQUEST_TIMEOUT_MS).toBe(30_000);
     const server = ctx.app.server as unknown as { requestTimeout: number; headersTimeout: number };
-    expect(server.requestTimeout).toBe(30_000);
+    expect(server.requestTimeout).toBe(300_000);
     expect(server.headersTimeout).toBe(30_000);
     expect(ctx.app.bodyTimeouts).toEqual({
-      requestMs: 30_000,
+      requestMs: 300_000,
       headersMs: 30_000,
       ordinaryMs: 30_000,
       inactivityMs: 30_000,

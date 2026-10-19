@@ -58,6 +58,8 @@ interface FakeRaw {
   destroyed: boolean;
   closed: boolean;
   errored: unknown;
+  /** Node sets `IncomingMessage.complete` only when the parser saw the full body. */
+  complete?: boolean;
   destroy(err?: unknown): void;
 }
 
@@ -73,6 +75,10 @@ function fakeRaw(headers: Record<string, string | undefined>): FakeRaw & EventEm
   ee.destroyed = false;
   ee.closed = false;
   ee.errored = null;
+  // A real `IncomingMessage` starts with `complete === false` and only flips
+  // to true once the parser has seen the full body. Fakes default to false so a
+  // test must state explicitly when the inbound body completed.
+  ee.complete = false;
   // What the policy's post-flush settle does to a real `IncomingMessage`.
   ee.destroy = (err?: unknown) => {
     ee.destroyed = true;
@@ -231,15 +237,87 @@ describe('RequestBodyTimeouts — arming', () => {
     p.dispose();
   });
 
-  it('the response exit clears the deadline even when the stream never ended', () => {
+  it('the response exit clears the deadline once the inbound body completed', () => {
     const { timers, pending } = manualTimers();
     const p = policy(timers);
-    // An injected request: no 'end' ever comes, but the reply was sent.
-    const injected = pair(fakeRaw({ 'content-length': '10' }), fakeReply());
-    p.onRequest(injected.req, injected.reply, () => {});
+    // A fully received body: Node's parser set `complete`, and there is nothing
+    // left to receive, so the slow handler/hash/fsync is never cut.
+    const raw = fakeRaw({ 'content-length': '10' });
+    raw.complete = true;
+    const reply = fakeReply();
+    const { req } = pair(raw, reply);
+    p.onRequest(req, reply as unknown as FastifyReply, () => {});
     expect(pending()).toHaveLength(1);
-    p.onResponse(injected.req, injected.reply, () => {});
-    expect(pending()).toHaveLength(0);
+    p.onResponse(req, reply as unknown as FastifyReply, () => {});
+    expect(pending(), 'a completed body has no receive deadline left').toHaveLength(0);
+    p.dispose();
+  });
+
+  it('the response exit RETAINS the deadline when the inbound body is incomplete', () => {
+    const { timers, pending } = manualTimers();
+    const p = policy(timers);
+    // An early rejection (401/403/404/429/413): the reply was sent, but the
+    // request body was never fully received (`complete` is still false, no
+    // 'end'). A finished response is NOT evidence the body arrived, so the
+    // ordinary budget must keep running — this is the P6c1f gap.
+    const raw = fakeRaw({ 'content-length': '10' });
+    const reply = fakeReply();
+    reply.sent = true;
+    const { req } = pair(raw, reply);
+    p.onRequest(req, reply as unknown as FastifyReply, () => {});
+    expect(pending()).toHaveLength(1);
+    p.onResponse(req, reply as unknown as FastifyReply, () => {});
+    expect(pending(), 'an incomplete body keeps its budget after the response').toHaveLength(1);
+    p.dispose();
+  });
+
+  it('a deadline that fires after the response finished refuses and closes without a second answer', () => {
+    const { timers, pending } = manualTimers();
+    const p = policy(timers);
+    const raw = fakeRaw({ 'content-length': '10' });
+    const reply = fakeReply();
+    reply.sent = true; // the early response is off the wire
+    // The raw response already flushed: attach-then-check must settle now.
+    (reply.raw as unknown as { writableFinished: boolean }).writableFinished = true;
+    const { req } = pair(raw, reply);
+    p.onRequest(req, reply as unknown as FastifyReply, () => {});
+    p.onResponse(req, reply as unknown as FastifyReply, () => {}); // body incomplete: retained
+
+    pending()[0]!.fire();
+
+    // No second response was written; the already-issued one stands alone.
+    expect(reply.statusCode, 'no second status is set').toBeUndefined();
+    expect(reply.body, 'no second body is sent').toBeUndefined();
+    // The connection joins the shared refused set and stops being fed.
+    expect(p.refusedConnections.has(raw.socket as object)).toBe(true);
+    expect(raw.paused).toBe(true);
+    // The flushed response means the request is destroyed right away, which
+    // settles any reader and bounds the socket — far before the native 300s.
+    expect(raw.destroyed).toBe(true);
+    expect(pending(), 'the fired timer is gone').toHaveLength(0);
+    p.dispose();
+  });
+
+  it('a deadline after an unflushed already-sent response waits for the flush before settling', () => {
+    const { timers, pending } = manualTimers();
+    const p = policy(timers);
+    const raw = fakeRaw({ 'content-length': '10' });
+    const reply = fakeReply();
+    reply.sent = true; // sent but not yet flushed
+    (reply.raw as unknown as { writableFinished: boolean }).writableFinished = false;
+    const { req } = pair(raw, reply);
+    p.onRequest(req, reply as unknown as FastifyReply, () => {});
+    p.onResponse(req, reply as unknown as FastifyReply, () => {});
+
+    pending()[0]!.fire();
+    // The response is still being handed to the socket: tearing down now could
+    // cut the answer, so the reader is settled only once it flushes.
+    expect(raw.destroyed, 'the already-issued response has not flushed yet').toBe(false);
+    expect(p.refusedConnections.has(raw.socket as object)).toBe(true);
+    reply.raw.emit('finish');
+    expect(raw.destroyed, 'the flushed response settles the reader and closes').toBe(true);
+    expect(reply.raw.listenerCount('finish')).toBe(0);
+    expect(reply.raw.listenerCount('close')).toBe(0);
     p.dispose();
   });
 });

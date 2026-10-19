@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildServer, REQUEST_TIMEOUT_MS } from '../../src/server/app.js';
+import { buildServer } from '../../src/server/app.js';
 import { closeDb } from '../../src/server/db.js';
 import type { Env } from '../../src/server/env.js';
 import type { Clock, Sleep } from '../../src/server/utils/clock.js';
@@ -191,12 +191,13 @@ export interface CreateTestServerOptions {
   /**
    * Receive-timeout overrides.
    *
-   * By default a test server pins the **native** `server.requestTimeout` to the
-   * historical 30 s (`REQUEST_TIMEOUT_MS`) — the number `rate-limit.test.ts`
-   * reads off the running server — while the application-level ordinary and
-   * inactivity budgets keep their production 30 s values. A test that needs the
-   * *production* native ceiling (the >30 s default-policy upload test) passes
-   * `{ requestMs: HTTP_REQUEST_RECEIVE_TIMEOUT_MS }` explicitly.
+   * By default a test server inherits the REAL `buildServer` defaults: the
+   * native `server.requestTimeout` ceiling (`HTTP_REQUEST_RECEIVE_TIMEOUT_MS`,
+   * 300 s), the native header guard (30 s), and the application-level ordinary
+   * and inactivity budgets (30 s each). There is no implicit native pin — a
+   * test that needs a *short* budget passes it explicitly and narrowly, and a
+   * test that wants to prove the shipped native ceiling reads it off the
+   * running server.
    */
   bodyTimeouts?: {
     requestMs?: number;
@@ -233,11 +234,11 @@ export async function createTestServer(
     ...(opts.metrics ? { metrics: opts.metrics } : {}),
     ...(opts.notify ? { notify: opts.notify } : {}),
     ...(opts.watchdog ? { watchdog: opts.watchdog } : {}),
-    // Test servers keep the historical 30 s native `requestTimeout` (what
-    // `rate-limit.test.ts` reads off the running server); production — and any
-    // test that asks for it explicitly — gets the 300 s ceiling. The
-    // application-level budgets are 30 s either way.
-    bodyTimeouts: { requestMs: REQUEST_TIMEOUT_MS, ...opts.bodyTimeouts },
+    // No implicit native pin: a test server inherits the real `buildServer`
+    // defaults (native 300 s ceiling, 30 s header guard, 30 s ordinary and
+    // inactivity budgets). A test that needs a shorter budget passes it
+    // explicitly through `opts.bodyTimeouts`.
+    bodyTimeouts: { ...opts.bodyTimeouts },
     client: { dir: opts.clientDir ?? clientFixtureDir() },
   });
 

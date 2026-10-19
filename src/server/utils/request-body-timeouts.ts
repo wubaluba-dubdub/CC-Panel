@@ -242,15 +242,20 @@ export class RequestBodyTimeouts {
   };
 
   /**
-   * The response exit. Safety net for every path where the body completed or
-   * died without the raw stream noticing first (a refusal answered before the
-   * body was read, a handler that never touched its body, an injected request)
-   * — a fully received request must never be cut while its handler runs, and
-   * this is what makes that true even where `'end'` is late by construction.
+   * The response exit. A finished response is NOT evidence the inbound body
+   * arrived, so this only disarms when Node's parser says the body fully
+   * completed (`req.raw.complete`). An early 401/403/404/429/413 answered while
+   * the client was still mid-body leaves the ordinary budget running, so the
+   * unread bytes are still bounded and the socket is closed right after the
+   * flush — this is the P6c1f gap. A completed body disarms here as a backstop
+   * for paths where `'end'` is late by construction, so a slow handler, hash,
+   * fsync or login padding is never cut.
    */
   onResponse = (req: FastifyRequest, _reply: FastifyReply, done: () => void): void => {
     const state = this.#states.get(req.raw);
-    if (state !== undefined) this.#disarm(state);
+    if (state !== undefined && (req.raw as { complete?: boolean }).complete === true) {
+      this.#disarm(state);
+    }
     done();
   };
 
@@ -357,6 +362,23 @@ export class RequestBodyTimeouts {
     // request — and `#disarm`'s idempotence means a later `onResponse` cannot
     // touch anything the fire already settled.
 
+    const { reply, req } = state;
+
+    // The reply was already sent (an early 401/403/404/429/413 answered before
+    // the inbound body completed, or a hijack). There is no second answer to
+    // give and — in inactivity mode — no reader left to cancel that could still
+    // produce one, so both shapes settle the same way: join the shared
+    // refused-connection policy, pause the parser so unread bytes can never
+    // become a pipelined follow-up, and bound the socket by destroying the raw
+    // request once the already-issued response has flushed. No second 408 is
+    // written and no response body is drained.
+    if (reply.sent) {
+      state.cancels.clear();
+      this.#markRefused(req);
+      this.#refuseAndCloseAfterFlush(req, reply);
+      return;
+    }
+
     if (mode === 'inactivity') {
       // The handler owns the reply: settle its pending body read with the
       // timeout error so the normal pipeline produces the 408, the refused
@@ -395,21 +417,10 @@ export class RequestBodyTimeouts {
     //   terminal state, the `finally` unlinks the `.tmp`, and no `'error'`
     //   event is raised, so a request with no consumer at all cannot throw one.
     //
-    // Either way the connection is refused first: unread bytes must never be
-    // parsed as a pipelined follow-up request. When the reply was already sent
-    // (a request auth or CSRF rejected while its body stalled), there is no
-    // answer left to give — the marking and the pause are still applied, and
-    // Node's native ceiling bounds the idle socket.
+    // The connection is refused first: unread bytes must never be parsed as a
+    // pipelined follow-up request.
     state.cancels.clear();
-    const { reply, req } = state;
-    const socket = req.raw.socket;
-    // An injected request's fake socket may not exist; the marking is for real
-    // connections, and a refusal must never throw on its way to the answer.
-    if (typeof socket === 'object' && socket !== null) {
-      this.refusedConnections.add(socket);
-    }
-    pauseSocket(req);
-    if (reply.sent) return; // already answered or hijacked: nothing to send or close
+    this.#markRefused(req);
     // Attached before the send so the flush cannot be missed: the first write
     // exit — `'finish'` (delivered) or `'close'` (the socket went first) —
     // settles any reader of this request. `destroy()` is idempotent, so both
@@ -424,6 +435,48 @@ export class RequestBodyTimeouts {
     reply.raw.once('close', settleReader);
     reply.header('Connection', 'close');
     reply.code(408).header('Content-Type', 'application/json').send(this.#errorBody(408));
+  }
+
+  /** Mark the connection refused and stop feeding the parser. Never throws. */
+  #markRefused(req: FastifyRequest): void {
+    const socket = req.raw.socket;
+    // An injected request's fake socket may not exist; the marking is for real
+    // connections, and a refusal must never throw on its way out.
+    if (typeof socket === 'object' && socket !== null) {
+      this.refusedConnections.add(socket);
+    }
+    pauseSocket(req);
+  }
+
+  /**
+   * The reply already went out; the only thing left is to bound the socket.
+   *
+   * `reply.sent` is true once the response was hijacked OR `raw.writableEnded`,
+   * so the response may still be mid-flush. Attaching `'finish'`/`'close'`
+   * *before* checking means a flush that already happened is not missed: if the
+   * response is already finished or destroyed, settle immediately rather than
+   * waiting on an event that will never re-fire. Both write exits — and a
+   * double-fire — settle idempotently by destroying the raw request, which
+   * rejects any pending reader from its own terminal state and lets the socket
+   * close, all without writing a second response.
+   */
+  #refuseAndCloseAfterFlush(req: FastifyRequest, reply: FastifyReply): void {
+    const raw = req.raw;
+    let settled = false;
+    const settle = (): void => {
+      if (settled) return;
+      settled = true;
+      reply.raw.off('finish', settle);
+      reply.raw.off('close', settle);
+      raw.destroy();
+    };
+    reply.raw.once('finish', settle);
+    reply.raw.once('close', settle);
+    // Attach-then-check: already flushed (or the socket already went) → settle
+    // now instead of waiting for an event that already fired.
+    if (reply.raw.writableFinished === true || reply.raw.destroyed === true) {
+      settle();
+    }
   }
 
   #watch(state: RequestState): ChunkBodyWatch {
