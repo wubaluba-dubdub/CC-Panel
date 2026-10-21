@@ -7,6 +7,7 @@ import {
   test,
   type BrowserContext,
   type ConsoleMessage,
+  type Dialog,
   type Locator,
   type Page,
   type Request,
@@ -987,4 +988,118 @@ test('rtl progress — Persian figures on screen, and the retry a failed row off
     if (dir !== null) await rm(dir, { recursive: true, force: true });
   }
   await endStep();
+});
+
+/**
+ * The batch belongs to the page that started it — asserted on the wire, where a future
+ * unmount bug has to show up.
+ *
+ * Two facts a source scan cannot prove: a *replaced* batch retires the job it abandoned —
+ * one silent abort POST for the upload it will never finish — and leaving the page mid-batch
+ * stops it: the in-flight chunk is cancelled, nothing further is dispatched, and the same
+ * single courtesy goes out with no prompt raised for a screen that is already gone. The
+ * committed row of the batch in between is retired by nothing.
+ */
+test('lifecycle — a replaced batch retires its open job; leaving the page stops the batch', async () => {
+  test.setTimeout(120_000);
+  startStep('lifecycle');
+  // The walk left the panel in Persian; this case speaks English.
+  await ensureProject();
+  if ((await page.locator('html').getAttribute('dir')) === 'rtl') {
+    await page.getByRole('radio', { name: 'English' }).click();
+  }
+  caption = FILES_CAPTION_EN;
+  await page.getByRole('tab', { name: 'Files', exact: true }).click();
+  await expect(files()).toBeVisible();
+
+  /** Every browser dialog this case would have raised — of which there may be none at all. */
+  const dialogs: string[] = [];
+  const onDialog = (dialog: Dialog): void => {
+    dialogs.push(`${dialog.type()}: ${dialog.message()}`);
+    void dialog.dismiss().catch(() => undefined);
+  };
+  /** The upload ids as the wire addressed them, in order: lost, committed, held. */
+  const chunkIds: string[] = [];
+  /** The ids the courtesy retirement went out for, in order. */
+  const retiredIds: string[] = [];
+  const onRequest = (request: Request): void => {
+    const path = new URL(request.url()).pathname;
+    const chunk = /\/uploads\/([^/]+)\/chunk$/.exec(path);
+    if (chunk?.[1] !== undefined && !chunkIds.includes(chunk[1])) chunkIds.push(chunk[1]);
+    if (request.method() === 'POST' && /\/uploads\/[^/]+\/abort$/.test(path)) {
+      retiredIds.push(path.split('/').at(-2) ?? '');
+    }
+  };
+  page.on('dialog', onDialog);
+  page.on('request', onRequest);
+
+  let dir: string | null = null;
+  try {
+    dir = await mkdtemp(join(tmpdir(), 'panel-e2e-lifecycle-'));
+
+    // ── A batch whose chunks never arrive: the row fails, its job stays open ────────
+    const lostName = 'lost-chunks.bin';
+    await writeFile(join(dir, lostName), Buffer.alloc(4 * 1024, 3));
+    let refused = 0;
+    const refuseChunks = async (route: Route): Promise<void> => {
+      refused += 1;
+      await route.abort('failed');
+    };
+    // A chunk PUT carries `?offset=`, and a glob has to match through to the end of the URL.
+    await page.route('**/uploads/*/chunk*', refuseChunks);
+    await page.locator('input[type="file"]').setInputFiles(join(dir, lostName));
+    await expect(uploadItem(UPLOADS_EN, lostName)).toContainText(PHASE.en.failed, { timeout: 30_000 });
+    expect(refused, 'the chunk was attempted the bounded number of times, then gave up').toBe(3);
+    await page.unroute('**/uploads/*/chunk*', refuseChunks);
+    expect(chunkIds, 'the failed batch opened exactly one job').toHaveLength(1);
+
+    // ── A second batch replaces the rows: the abandoned job is retired on the way out ──
+    const secondName = 'second-batch.bin';
+    await writeFile(join(dir, secondName), Buffer.alloc(2 * 1024, 5));
+    await page.locator('input[type="file"]').setInputFiles(join(dir, secondName));
+    await expect(uploadItem(UPLOADS_EN, secondName)).toContainText(PHASE.en.done, { timeout: 30_000 });
+    expect(chunkIds, 'the second batch opened its own job').toHaveLength(2);
+    // The row that failed is gone, and so is the job it left open — one abort, addressed to
+    // that job's id. Nothing else was retired: the committed job is never aborted.
+    expect(retiredIds, 'the replaced batch retired its open job, and nothing else').toEqual([
+      chunkIds[0]!,
+    ]);
+
+    // ── Leaving the page mid-batch: the batch stops, one courtesy goes out, no prompt ──
+    const heldName = 'held-mid-flight.bin';
+    await writeFile(join(dir, heldName), Buffer.alloc(600 * 1024, 7));
+    let held = 0;
+    const hold = async (route: Route): Promise<void> => {
+      held += 1;
+      await sleep(6_000);
+      await route.continue().catch(() => undefined);
+    };
+    await page.route('**/uploads/*/chunk*', hold);
+    await page.locator('input[type="file"]').setInputFiles(join(dir, heldName));
+    await expect(uploadItem(UPLOADS_EN, heldName)).toContainText(PHASE.en.uploading, { timeout: 15_000 });
+    expect(chunkIds, 'the held batch opened its own job').toHaveLength(3);
+
+    await page.getByRole('tab', { name: 'Summary', exact: true }).click();
+    const atLeave = wireOf('lifecycle').filter((entry) => entry.kind === 'chunk').length;
+    await sleep(6_000);
+    const afterLeave = wireOf('lifecycle').filter((entry) => entry.kind === 'chunk').length;
+    expect(afterLeave, 'nothing further was dispatched after the page was left').toBe(atLeave);
+    expect(held, 'the held chunk was cancelled, not re-sent').toBe(1);
+    // The in-flight job — and only it — got the single courtesy retirement on the way out.
+    expect(retiredIds).toEqual([chunkIds[0]!, chunkIds[2]!]);
+    // The panel is alive on the summary tab: the batch raised no prompt, dropped no session,
+    // and asked nothing of an operator on a screen that no longer exists.
+    await expect(page.getByRole('tab', { name: 'Summary', exact: true })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(dialogs, 'a departing batch asks no question of anyone').toEqual([]);
+
+    await endStep();
+  } finally {
+    page.off('dialog', onDialog);
+    page.off('request', onRequest);
+    await page.unroute('**/uploads/*/chunk*').catch(() => undefined);
+    if (dir !== null) await rm(dir, { recursive: true, force: true });
+  }
 });

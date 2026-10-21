@@ -409,12 +409,25 @@ export class UploadPauseGate {
     return Math.max(0, this.#until - now);
   }
 
-  /** Resolves once the shared deadline has passed; rejects at once if `signal` aborts. */
+  /**
+   * Resolves once the shared deadline has passed **as it stands when this call wakes**;
+   * rejects at once if `signal` aborts.
+   *
+   * The deadline is re-read after every sleep rather than snapshotted once: another worker
+   * is free to move it *while* this one is asleep, and a waiter that resolved against the
+   * figure it took at entry would be admitted to a bucket the server is still refusing —
+   * which is precisely the herd a shared clock exists to prevent. Each sleep is a single
+   * `abortableDelay`, so every exit path clears its timer and its listener, and an abort
+   * lands between two sleeps rather than at the end of one.
+   */
   async wait(signal: AbortSignal): Promise<void> {
-    const wait = this.remaining();
-    if (wait === 0) return;
-    if (signal.aborted) throw abortError();
-    await abortableDelay(wait, signal);
+    for (;;) {
+      if (signal.aborted) throw abortError();
+      const wait = this.remaining();
+      if (wait === 0) return;
+      await abortableDelay(wait, signal);
+      // Loop: the deadline may have moved while this waiter slept.
+    }
   }
 }
 

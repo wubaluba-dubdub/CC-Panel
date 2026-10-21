@@ -26,7 +26,6 @@ import {
 import { formatBytes, formatPercent } from '../../lib/format.js';
 import {
   UploadPauseGate,
-  UploadRateLimited,
   abortableDelay,
   isAbortError,
   newChunkUploadJob,
@@ -92,6 +91,17 @@ export function FileBrowser({
    * object rather than matching a later pick by name or size.
    */
   const jobs = useRef(new Map<number, ChunkUploadJob>());
+  /**
+   * Page/project/batch **ownership**: one counter, bumped synchronously the moment this page
+   * or its project goes away. Every async continuation — a worker, a retry, a batch epilogue —
+   * captures the value it started under and checks it before touching any UI state, so a
+   * continuation from a disposed page can never patch a row, flash a message, refresh a
+   * listing, reset a busy flag, clear a controller or re-enable a picker that belong to the
+   * page that replaced it.
+   */
+  const owned = useRef(0);
+  /** Row ids whose last failure left the outcome unconfirmed — never aborted as a courtesy. */
+  const unresolved = useRef(new Set<number>());
   /** The running batch's own cancel: leaving the page or the project stops every worker. */
   const batchAbort = useRef<AbortController | null>(null);
   /** The one backoff clock both workers read, so a rate limit is not met with two retries. */
@@ -104,23 +114,41 @@ export function FileBrowser({
   }, [dirty, onDirtyChange]);
 
   useEffect(() => {
+    // Captured at setup — both are mutated in place, never re-assigned, so this *is* the
+    // map and set the cleanup below will walk.
+    const jobsInFlight = jobs.current;
+    const unresolvedInFlight = unresolved.current;
     // Changing project or closing the tab stops the batch at once — an in-flight chunk is
     // aborted rather than left to finish against a screen that is no longer showing it. What
     // is *not* sent on the way out matters just as much: an abort is a courtesy to the
-    // server's journal, so it goes out only for a job no finalize has been attempted on. A
-    // job whose finalize was attempted keeps its outcome to itself, because the commit may
-    // already have happened and an abort would be a guess about it.
-    const jobsInFlight = jobs.current;
+    // server's journal, so it goes out only for a job no finalize has been attempted on and
+    // whose outcome is still known — never for a committed job, never after a finalize was
+    // attempted (the commit may already have happened), and never for a job whose last
+    // failure left its outcome unconfirmed, because aborting that would be a guess about it.
     return () => {
+      // Synchronously first: from this instant no continuation of this page may touch the
+      // UI, whatever it was mid-await on.
+      owned.current += 1;
       const abort = batchAbort.current;
       batchAbort.current = null;
       abort?.abort();
-      for (const job of jobsInFlight.values()) {
-        if (job.uploadId !== null && !job.finalizeAttempted) {
-          void abortUpload(uuid, job.uploadId).catch(() => undefined);
+      const retiring: Promise<void>[] = [];
+      for (const [id, job] of jobsInFlight) {
+        if (
+          job.uploadId !== null &&
+          !job.finalizeAttempted &&
+          !job.committed &&
+          !unresolvedInFlight.has(id)
+        ) {
+          retiring.push(abortUpload(uuid, job.uploadId).catch(() => undefined));
         }
       }
       jobsInFlight.clear();
+      unresolvedInFlight.clear();
+      // Bounded fan-out: one request per eligible job, each silent and each limited by its
+      // own clock inside `abortUpload` — never by the already-aborted batch signal, and
+      // never awaited by a page that is already gone.
+      void Promise.all(retiring);
     };
   }, [uuid]);
 
@@ -269,14 +297,38 @@ export function FileBrowser({
     void createEntry(nameDialog.mode, check.name);
   };
 
-  /** One row's figures or message, patched by id. Every upload update goes through here. */
-  const patchRow = (id: number, patch: (row: UploadRow) => Partial<UploadRow>): void => {
+  /**
+   * One row's figures or message, patched by id. Every upload update goes through here —
+   * and through the ownership check, so a continuation captured by a page that has since
+   * been replaced patches nothing on the batch that replaced it.
+   *
+   * `mine` defaults to the caller's own generation: a patch made while this page is the
+   * one on screen always passes, and only a continuation that carries an older token can
+   * be refused.
+   */
+  const patchRow = (
+    id: number,
+    patch: (row: UploadRow) => Partial<UploadRow>,
+    mine: number = owned.current,
+  ): void => {
+    if (mine !== owned.current) return;
     setBatch((current) => current.map((row) => (row.id === id ? { ...row, ...patch(row) } : row)));
   };
 
   /** A row's own message: the upload's closed set first, then every other screen's mapping. */
   const errorKeyFor = (failure: unknown): TranslationKey =>
     uploadErrorKeyOf(failure) ?? errorKeyOf(failure);
+
+  /**
+   * The wait the server itself asked for, read **structurally** so a plain `ApiError` 429
+   * that carries a `Retry-After` header reports its seconds as well as the typed
+   * `UploadRateLimited` does. `null` is not "no wait" — it is a wait whose length nobody
+   * knows, and the row's wording has to be the one that fits that.
+   */
+  const retryAfterOf = (failure: unknown): number | null => {
+    const seconds = (failure as { retryAfterSeconds?: unknown } | null)?.retryAfterSeconds;
+    return typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+  };
 
   const onPick = (event: React.ChangeEvent<HTMLInputElement>): void => {
     const files = event.target.files;
@@ -290,6 +342,27 @@ export function FileBrowser({
     // arrives while a batch runs is refused rather than queued behind it. Two rows with the
     // same name writing the same folder is a race the operator was never asked to run.
     if (picked.length === 0 || uploading) return;
+
+    // The rows below replace the batch on screen, so that batch's jobs go with them: a
+    // failed row's job is retained *only* while its "try again" button exists, and a new
+    // selection deletes every one of them. An open pre-finalize job whose outcome is known
+    // is retired on the way out — that is what abandoning a row means to the journal — while
+    // committed, finalize-attempted and unconfirmed-outcome jobs are left to themselves,
+    // because an abort at that point would be a guess about a commit.
+    const retiring: Promise<void>[] = [];
+    for (const [id, job] of jobs.current) {
+      if (
+        job.uploadId !== null &&
+        !job.finalizeAttempted &&
+        !job.committed &&
+        !unresolved.current.has(id)
+      ) {
+        retiring.push(abortUpload(uuid, job.uploadId).catch(() => undefined));
+      }
+    }
+    jobs.current.clear();
+    unresolved.current.clear();
+    void Promise.all(retiring);
 
     const target = dir;
     const planned: UploadRow[] = picked.map((file) => {
@@ -326,23 +399,36 @@ export function FileBrowser({
     controller: AbortController,
     gate: UploadPauseGate,
     count: { succeeded: number },
+    mine: number,
   ): Promise<void> => {
     let next = 0;
     const worker = async (): Promise<void> => {
       for (;;) {
+        // Ownership and cancellation, checked before the *next* dispatch — not after it. A
+        // page that has been replaced, or a batch whose cancel has been fired, picks up no
+        // further row and sends nothing more; at most these two workers ever run.
+        if (mine !== owned.current || controller.signal.aborted) return;
         const index = next;
         next += 1;
         const row = rows[index];
         if (row === undefined) return;
         const job = jobs.current.get(row.id);
         if (job === undefined || row.error !== null) continue;
-        patchRow(row.id, (current) => ({ progress: { ...current.progress, phase: 'preparing' } }));
+        patchRow(
+          row.id,
+          (current) => ({ progress: { ...current.progress, phase: 'preparing' } }),
+          mine,
+        );
         // The server's own wait is honoured *before* anything is sent: a retry that ignored
         // `Retry-After` would be refused for the reason the last one was, and would spend the
         // attempt it was trying to save.
         const warm = cooldownUntil.current - Date.now();
         if (warm > 0) {
-          patchRow(row.id, (current) => ({ progress: { ...current.progress, phase: 'retrying' } }));
+          patchRow(
+            row.id,
+            (current) => ({ progress: { ...current.progress, phase: 'retrying' } }),
+            mine,
+          );
           try {
             await abortableDelay(warm, controller.signal);
           } catch {
@@ -353,20 +439,38 @@ export function FileBrowser({
           await uploadFileInChunks(job, {
             signal: controller.signal,
             gate,
-            onProgress: (progress) => patchRow(row.id, () => ({ progress })),
+            onProgress: (progress) => patchRow(row.id, () => ({ progress }), mine),
           });
           count.succeeded += 1;
-          patchRow(row.id, (current) => ({ progress: { ...current.progress, phase: 'done' } }));
+          // The only moment a row says Done, and the moment its `File` is no longer needed:
+          // a done row is never offered a retry, so the job is released here rather than
+          // held until the next pick replaces the rows.
+          jobs.current.delete(row.id);
+          patchRow(
+            row.id,
+            (current) => ({ progress: { ...current.progress, phase: 'done' } }),
+            mine,
+          );
         } catch (failure) {
           // The page is going away: the row it would have been written on is going with it.
           if (isAbortError(failure)) continue;
-          const wait = failure instanceof UploadRateLimited ? failure.retryAfterSeconds : null;
+          const wait = retryAfterOf(failure);
           if (wait !== null) cooldownUntil.current = Date.now() + wait * 1000;
-          patchRow(row.id, (current) => ({
-            progress: { ...current.progress, phase: 'failed' },
-            error: errorKeyFor(failure),
-            errorSeconds: wait,
-          }));
+          const key = errorKeyFor(failure);
+          // A failure that cannot confirm the outcome marks its row: cleanup will not send
+          // an abort for it, because there is nothing left to say honestly about this job.
+          if (UNCONFIRMED_KEYS.has(key)) unresolved.current.add(row.id);
+          patchRow(
+            row.id,
+            (current) => ({
+              progress: { ...current.progress, phase: 'failed' },
+              // A 429 whose wait is unknown says so in words instead of printing the
+              // `{seconds}` placeholder back at the operator.
+              error: key === 'error.rateLimited' && wait === null ? 'error.rateLimitedNoWait' : key,
+              errorSeconds: wait,
+            }),
+            mine,
+          );
         }
       }
     };
@@ -375,6 +479,7 @@ export function FileBrowser({
 
   /** Starts one batch — a pick, or one row's retry — and closes it the same way either time. */
   const startBatch = async (rows: readonly UploadRow[]): Promise<void> => {
+    const mine = owned.current;
     const controller = new AbortController();
     const gate = batchGate.current ?? new UploadPauseGate();
     batchAbort.current = controller;
@@ -382,13 +487,17 @@ export function FileBrowser({
     setUploading(true);
     try {
       const count = { succeeded: 0 };
-      await runBatch(rows, controller, gate, count);
+      await runBatch(rows, controller, gate, count, mine);
+      if (mine !== owned.current) return;
       // Only a committed success is worth a fresh listing. A row that failed has written
       // nothing, and a refresh would hide the very row the operator is about to retry.
       if (count.succeeded > 0) refresh();
       setFlash(t('files.uploaded', { count: count.succeeded }));
     } finally {
-      setUploading(false);
+      // A page that has been replaced has already shown *its* rows the busy state go; this
+      // continuation resets the picker of the page that replaced it only if it is still the
+      // page on screen — the same test, applied to the flag rather than the message.
+      if (mine === owned.current) setUploading(false);
       if (batchAbort.current === controller) {
         batchAbort.current = null;
         batchGate.current = null;
@@ -402,6 +511,9 @@ export function FileBrowser({
     // A name the server would refuse is refused here too: a second attempt at it would fail
     // the way the first did, for the same reason, and cost a create to learn it.
     if (job === undefined || row.error === 'error.invalidPath' || uploading) return;
+    // The operator asked again: this run gets the bounded read-only check that re-decides an
+    // unconfirmed outcome, so the row is no longer among the ones cleanup must not touch.
+    unresolved.current.delete(row.id);
     patchRow(row.id, (current) => ({
       progress: { ...current.progress, phase: 'queued' },
       error: null,
@@ -668,6 +780,19 @@ const PHASE_KEYS: Record<UploadProgress['phase'], TranslationKey> = {
   done: 'files.statusDone',
   failed: 'files.statusFailed',
 };
+
+/**
+ * The failures whose *outcome* the transport itself refuses to confirm: a journal that says
+ * it cannot prove itself, a reply that never came, an answer from the wrong address. A row
+ * whose last failure is one of these keeps its job out of the cleanup retire loop — sending
+ * an abort for a job whose outcome is unconfirmed would replace "not confirmed" with a
+ * claim, which is the exact lie these keys exist to avoid.
+ */
+const UNCONFIRMED_KEYS: ReadonlySet<TranslationKey> = new Set<TranslationKey>([
+  'files.uploadRecoveryUnknown',
+  'files.uploadNoReply',
+  'files.uploadRedirected',
+]);
 
 type NameMode = 'newFolder' | 'newFile' | 'rename';
 

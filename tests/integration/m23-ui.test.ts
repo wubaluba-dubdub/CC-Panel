@@ -200,6 +200,86 @@ describe('M2.3 — the file browser keeps to its own side of the wire', () => {
   });
 });
 
+describe('M2.3 — an upload batch belongs to the page that started it', () => {
+  const browser = (): string => client('pages/files/FileBrowser.tsx');
+
+  it('invalidates the page’s ownership the instant it goes, before anything is aborted', () => {
+    const source = browser();
+    // The cleanup effect is the one place a leaving page may still act — and the first thing
+    // it does is retire its own generation, synchronously, before the batch's cancel fires
+    // and before any disposal request leaves the tab. A continuation that awaited something
+    // already carries the stale token by the time any of it could run.
+    const bumped = source.indexOf('owned.current += 1');
+    const cancelled = source.indexOf('abort?.abort()');
+    expect(bumped, 'the ownership counter is bumped in the cleanup').toBeGreaterThan(-1);
+    expect(cancelled, 'the batch cancel fires in the cleanup').toBeGreaterThan(-1);
+    expect(bumped, 'ownership is retired before the cancel, not after it').toBeLessThan(cancelled);
+    // Every async continuation of this page is refused by that counter: the row patches, and
+    // the worker loop before its next dispatch.
+    expect(source).toContain('if (mine !== owned.current) return;');
+    expect(source).toContain('if (mine !== owned.current || controller.signal.aborted) return;');
+  });
+
+  it('runs exactly two workers, and asks both cancellations before every dispatch', () => {
+    const source = browser();
+    // Two files in flight, never one per selected file: the batch's concurrency is a
+    // constant, and the guard that stops it sits at the *top* of the worker's loop — before
+    // the next dispatch — not after a request came back.
+    expect(source).toContain('await Promise.all([worker(), worker()]);');
+    expect(
+      source.match(/mine !== owned\.current \|\| controller\.signal\.aborted/g),
+      'the loop guard appears once, at the top of the worker loop',
+    ).toHaveLength(1);
+  });
+
+  it('releases a finished row’s job, and retires only what may still be retired', () => {
+    const source = browser();
+    // A done row is never offered a retry, so its `File` handle and job identity are
+    // released the moment the commit is proven — not held until the next pick replaces
+    // the rows.
+    expect(source).toContain('jobs.current.delete(row.id);');
+    // The cleanup's retire loop is a closed set: an open job whose outcome is still known.
+    // After a finalize was attempted, on a committed job, or on a row whose last failure
+    // left its outcome unconfirmed, there is nothing left to say honestly — no abort is
+    // sent for any of them.
+    const retire = /for \(const \[id, job\] of jobsInFlight\) \{[\s\S]*?\n      \}/.exec(source)?.[0] ?? '';
+    expect(retire).not.toBe('');
+    expect(retire).toContain('job.uploadId !== null');
+    expect(retire).toContain('!job.finalizeAttempted');
+    expect(retire).toContain('!job.committed');
+    expect(retire).toContain('!unresolvedInFlight.has(id)');
+  });
+
+  it('calls the disposal silently — no signal, no third argument, no screen behind it', () => {
+    const source = browser();
+    // Every retirement is `abortUpload(uuid, job.uploadId)`: the disposal path chooses its
+    // own silent, bounded budget inside `lib/api.ts`. The screen never passes the batch's
+    // already-aborted signal — which would cancel the courtesy before it left the tab — and
+    // never an options object that could re-enable an interactive reply.
+    const calls = [...source.matchAll(/abortUpload\(([^)]*)\)/g)].map((match) => match[1] ?? '');
+    expect(calls.length).toBeGreaterThan(0);
+    for (const args of calls) expect(args).toBe('uuid, job.uploadId');
+    // The rows that mean "the outcome was not confirmed" are the closed set cleanup must
+    // not touch — three keys both dictionaries carry.
+    const unconfirmed = /const UNCONFIRMED_KEYS[\s\S]*?\]\);/.exec(source)?.[0] ?? '';
+    expect(unconfirmed).not.toBe('');
+    expect(unconfirmed).toContain('files.uploadRecoveryUnknown');
+    expect(unconfirmed).toContain('files.uploadNoReply');
+    expect(unconfirmed).toContain('files.uploadRedirected');
+  });
+
+  it('marks a row whose outcome is unconfirmed, and clears the mark only when asked again', () => {
+    const source = browser();
+    // The failure handler is where the mark is set — from the closed set, never from the
+    // sentence a dictionary happens to print — and the row's own retry is the only thing
+    // that lifts it, because a retry *is* the bounded read-only check that re-decides.
+    expect(source).toContain('if (UNCONFIRMED_KEYS.has(key)) unresolved.current.add(row.id);');
+    const retry = /const retryRow = [\s\S]*?\n  \};/.exec(source)?.[0] ?? '';
+    expect(retry).not.toBe('');
+    expect(retry).toContain('unresolved.current.delete(row.id);');
+  });
+});
+
 describe('M2.3 — a refused save shows both versions before anything is written', () => {
   it('renders the comparison as two read-only textareas, each behind its own label', () => {
     const editor = client('pages/files/FileEditor.tsx');

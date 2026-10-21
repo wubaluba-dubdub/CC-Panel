@@ -85,8 +85,8 @@ interface Server {
   statuses: number;
   finalizes: number;
   aborts: number;
-  create: (server: Server) => Response;
-  status: (server: Server) => Response;
+  create: (server: Server, call: WireCall) => Response;
+  status: (server: Server, call: WireCall) => Response;
   finalize: (server: Server) => Response;
   abort: (server: Server) => Response;
 }
@@ -341,9 +341,9 @@ function install(): void {
     wire.push(call);
     const path = url.startsWith(BASE) ? url.slice(BASE.length) : url;
     const project = `/api/projects/${UUID}/uploads`;
-    if (method === 'POST' && path === project) return srv.create(srv);
+    if (method === 'POST' && path === project) return srv.create(srv, call);
     if (method === 'GET' && path.startsWith(`${project}/`) && !path.includes('/finalize') && !path.includes('/abort')) {
-      return srv.status(srv);
+      return srv.status(srv, call);
     }
     if (method === 'POST' && path === `${project}/${UPLOAD_ID}/finalize`) return srv.finalize(srv);
     if (method === 'POST' && path === `${project}/${UPLOAD_ID}/abort`) return srv.abort(srv);
@@ -738,16 +738,20 @@ describe('retries — bounded, shared, and never past the server’s own wait', 
   it('holds one gate for both workers, so the slower of the two is the batch’s wait', async () => {
     resetServer(2500, 1024);
     const gate = new UploadPauseGate();
-    let attempt = 0;
-    srv.create = (server) => {
-      attempt += 1;
-      // Row A is rate limited for five seconds; row B fails with a plain500, whose own rung
-      // is250 ms — B must wait out A's five seconds anyway, because the batch has one clock.
-      if (attempt === 1) {
+    // Row A is rate limited for five seconds; row B fails with a plain500, whose own rung
+    // is250 ms — B must wait out A's five seconds anyway, because the batch has one clock.
+    // Keyed on the file each create is *for*, so the script stays deterministic however
+    // admission interleaves the two workers' attempts.
+    const opens = new Map<string, number>();
+    srv.create = (server, call) => {
+      const path = JSON.parse(call.body!).path as string;
+      const seen = (opens.get(path) ?? 0) + 1;
+      opens.set(path, seen);
+      if (path === 'uploads/a.bin' && seen === 1) {
         return json(429, { error: 'Too many', code: 'rate_limited' }, { 'retry-after': '5' });
       }
-      if (attempt === 2) return json(500, { error: 'Internal', code: 'server_error' });
-      if (attempt === 4) return json(409, { error: 'Conflict', code: 'conflict' });
+      if (path === 'uploads/b.bin' && seen === 1) return json(500, { error: 'Internal', code: 'server_error' });
+      if (path === 'uploads/b.bin') return json(409, { error: 'Conflict', code: 'conflict' });
       return json(201, view(server, { uploadId: UPLOAD_ID }));
     };
 
@@ -766,14 +770,141 @@ describe('retries — bounded, shared, and never past the server’s own wait', 
     expect(b.error).toBeInstanceOf(ApiError);
     expect((b.error as ApiError).status).toBe(409);
 
-    const times = creates().map((call) => call.at);
-    expect(times).toHaveLength(4);
-    const opened = times[0]!;
+    const mine = (path: string): WireCall[] =>
+      creates().filter((call) => (JSON.parse(call.body!).path as string) === path);
+    const aCreates = mine('uploads/a.bin');
+    const bCreates = mine('uploads/b.bin');
+    expect(aCreates).toHaveLength(2);
+    expect(bCreates).toHaveLength(2);
+    const opened = aCreates[0]!.at;
     // A's own wait: five seconds, from the header rather than from the ladder.
-    expect(times[2]! - opened).toBeGreaterThanOrEqual(5_000);
-    // B's retry is held to the same deadline although its own rung is a quarter of a second.
-    expect(times[3]! - opened).toBeGreaterThanOrEqual(5_000);
-    expect(times[3]! - opened).toBeLessThan(10_000);
+    expect(aCreates[1]!.at - opened).toBeGreaterThanOrEqual(5_000);
+    // The finding this gate rework exists for: the *healthy* row's first dispatch waited out
+    // the other row's wait. Admission runs before every create, not only before a retry.
+    expect(bCreates[0]!.at - opened).toBeGreaterThanOrEqual(5_000);
+    expect(bCreates[0]!.at - opened).toBeLessThan(10_000);
+    // B's own rung (250 ms) is added to the shared deadline, never measured from t0.
+    expect(bCreates[1]!.at - opened).toBeGreaterThanOrEqual(5_000);
+    expect(bCreates[1]!.at - opened).toBeLessThan(10_000);
+  });
+});
+
+describe('the shared retry gate — one clock, re-read after every wake', () => {
+  it('re-reads the shared deadline after every sleep, so a pause issued mid-wait still holds', async () => {
+    const gate = new UploadPauseGate();
+    gate.pause(1_000);
+    let resolved = false;
+    const waiting = gate.wait(new AbortController().signal).then(() => {
+      resolved = true;
+    });
+    // Mid-sleep, the *other* worker's failure moves the deadline out to four seconds. A
+    // waiter that remembered the sleep it started on would wake at one second and dispatch
+    // into a wait the server has not finished with.
+    gate.pause(3_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(resolved, 'the waiter is still held after its first sleep ran out').toBe(false);
+    await vi.advanceTimersByTimeAsync(3_100);
+    await waiting;
+    expect(resolved).toBe(true);
+  });
+
+  it('holds a status read’s own 429 on the same clock as a chunk’s', async () => {
+    resetServer(2500, 1024);
+    // The chunk's bytes landed but its reply never came: the journal is asked, and the
+    // *first* read is rate limited. The read's wait belongs to the batch, so the chunk's
+    // retry — whose own rung is a quarter of a second — is held for the server's three.
+    chunkPlans = [droppedConnection, applyChunk];
+    let probes = 0;
+    srv.status = (server) => {
+      server.statuses += 1;
+      probes += 1;
+      if (probes === 1) {
+        return json(429, { error: 'Too many', code: 'rate_limited' }, { 'retry-after': '3' });
+      }
+      return json(200, view(server));
+    };
+
+    const commit = await complete(uploadFileInChunks(newJob(new Blob([contentOf(2500)]))));
+
+    expect(commit).toEqual({ etag: ETag, bytes: 2500 });
+    expect(chunkCalls[1]!.at - chunkCalls[0]!.at).toBeGreaterThanOrEqual(3_000);
+    // The second probe waited the read's own Retry-After out on the shared gate, and those
+    // two probes are all the journal was asked before the offset was believed.
+    expect(statusCalls()).toHaveLength(2);
+    expect(offsets()).toEqual([0, 1024, 2048]);
+  });
+
+  it('holds the whole batch for a Retry-After long enough to be a decision', async () => {
+    resetServer(2500, 1024);
+    const gate = new UploadPauseGate();
+    srv.create = (server, call) => {
+      const path = JSON.parse(call.body!).path as string;
+      // Row A's wait is two minutes: past the ceiling that makes waiting a *decision*, so
+      // the row stops and says the figure — but the shared clock still moves, and the
+      // healthy row is held for every second of it rather than walking into the same bucket.
+      if (path === 'uploads/a.bin') {
+        return json(429, { error: 'Too many', code: 'rate_limited' }, { 'retry-after': '120' });
+      }
+      return json(201, view(server, { uploadId: UPLOAD_ID }));
+    };
+
+    const first = uploadFileInChunks(newJob(new Blob([contentOf(2500)]), 'uploads/a.bin'), { gate });
+    for (let tick = 0; tick < 60 && gate.remaining() === 0; tick += 1) await Promise.resolve();
+    expect(gate.remaining()).toBeGreaterThanOrEqual(115_000);
+    const second = uploadFileInChunks(newJob(new Blob([contentOf(2500)]), 'uploads/b.bin'), { gate });
+    const outcomes = await driveAll([first, second]);
+    const a = outcomes[0];
+    const b = outcomes[1];
+
+    if (a?.settled !== true || a.ok) throw new Error('the rate-limited row did not stop');
+    expect(a.error).toBeInstanceOf(UploadRateLimited);
+    expect((a.error as UploadRateLimited).retryAfterSeconds).toBe(120);
+    if (b?.settled !== true || !b.ok) throw new Error('the healthy row was not held to the wait');
+    expect(b.value).toEqual({ etag: ETag, bytes: 2500 });
+
+    const mine = (path: string): WireCall[] =>
+      creates().filter((call) => (JSON.parse(call.body!).path as string) === path);
+    // One attempt for the row that stopped: a decision is not waited on, and not retried.
+    expect(mine('uploads/a.bin')).toHaveLength(1);
+    const bCreates = mine('uploads/b.bin');
+    expect(bCreates).toHaveLength(1);
+    expect(bCreates[0]!.at - mine('uploads/a.bin')[0]!.at).toBeGreaterThanOrEqual(115_000);
+  });
+
+  it('lands an abort on a shared wait at once, and sends nothing behind it', async () => {
+    resetServer(2500, 1024);
+    const gate = new UploadPauseGate();
+    let limited = false;
+    srv.create = (server, call) => {
+      const path = JSON.parse(call.body!).path as string;
+      if (path === 'uploads/a.bin' && !limited) {
+        limited = true;
+        return json(429, { error: 'Too many', code: 'rate_limited' }, { 'retry-after': '5' });
+      }
+      return json(201, view(server, { uploadId: UPLOAD_ID }));
+    };
+
+    const first = uploadFileInChunks(newJob(new Blob([contentOf(2500)]), 'uploads/a.bin'), { gate });
+    for (let tick = 0; tick < 60 && gate.remaining() === 0; tick += 1) await Promise.resolve();
+    expect(gate.remaining()).toBeGreaterThanOrEqual(5_000);
+    const cancelled = new AbortController();
+    const second = uploadFileInChunks(newJob(new Blob([contentOf(2500)]), 'uploads/b.bin'), {
+      gate,
+      signal: cancelled.signal,
+    });
+    // The operator leaves one second into the five-second wait: the wait is abortable, so
+    // this settles at once — and the request it was waiting to send never leaves.
+    setTimeout(() => cancelled.abort(), 1_000);
+    const outcomes = await driveAll([first, second]);
+    const a = outcomes[0];
+    const b = outcomes[1];
+
+    if (a?.settled !== true || a.ok !== true) throw new Error('the first row did not finish');
+    expect(a.value).toEqual({ etag: ETag, bytes: 2500 });
+    if (b?.settled !== true || b.ok) throw new Error('the cancelled row did not stop with the abort');
+    expect(isAbortError(b.error)).toBe(true);
+    const bCreates = creates().filter((call) => (JSON.parse(call.body!).path as string) === 'uploads/b.bin');
+    expect(bCreates, 'a wait the signal cut short dispatched nothing behind it').toEqual([]);
   });
 });
 
@@ -878,6 +1009,33 @@ describe('three clocks: inactivity, the reply wait, and no deadline at all', () 
     expect(chunkCalls).toHaveLength(3);
   });
 
+  it('aborts the live request when the reply wait runs out, and a late answer changes nothing', async () => {
+    resetServer(2500, 1024);
+    /** The body goes out whole, the journal records nothing, and the reply arrives far too late. */
+    const lateAnswer: ChunkPlan = async (xhr, call) => {
+      const offset = offsetOf(call.url);
+      const length = call.body.byteLength;
+      xhr.progress(length);
+      xhr.bodySent();
+      await sleep(310_000);
+      xhr.answer(200, view(srv, { received: offset + length }));
+    };
+    chunkPlans = [lateAnswer, applyChunk];
+    const started = Date.now();
+
+    const commit = await complete(uploadFileInChunks(newJob(new Blob([contentOf(2500)]))));
+
+    expect(commit).toEqual({ etag: ETag, bytes: 2500 });
+    // The reply wait is what fired — five minutes, not the thirty-second payload clock —
+    // and it cancelled the request it was waiting on rather than leaving it running.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(300_000);
+    expect(FakeXhr.instances[0]!.aborted).toBe(true);
+    // The journal held nothing, so the identical chunk went again; the answer that arrived
+    // after the budget expired moved no offset and settled nothing a second time.
+    expect(offsets()).toEqual([0, 0, 1024, 2048]);
+    expect(statusCalls()).toHaveLength(1);
+  });
+
   it('reconciles a connection that dropped under a half-sent body', async () => {
     resetServer(2500, 1024);
     chunkPlans = [droppedConnection];
@@ -949,11 +1107,205 @@ describe('an outcome nobody can prove', () => {
 
     const error = await rejected(uploadFileInChunks(newJob(new Blob([contentOf(2500)]))));
 
-    expect(error).toBeInstanceOf(ApiError);
-    expect((error as ApiError).status).toBe(409);
+    // The journal said the outcome cannot be proved. The probes are spent, and the run
+    // stops with *that* truth — a fourth mutation would be a guess about a commit that may
+    // already have happened, and the 409 behind it is never reported as if it were the end.
+    expect(error).toBeInstanceOf(UploadUnrecoverableError);
+    expect((error as UploadUnrecoverableError).reason).toBe('recovery');
+    expect(uploadErrorKeyOf(error)).toBe('files.uploadRecoveryUnknown');
     // One attempt at the commit, single-attempt probes, and a refusal rather than a guess.
     expect(finalizes()).toHaveLength(1);
     expect(statusCalls()).toHaveLength(MAX_STATUS_PROBES);
+  });
+
+  it('stops after unknown status following a *retriable* finalize failure — no fourth mutation', async () => {
+    resetServer(2500, 1024);
+    // The failure this regression exists for: the commit fails with a `503` the old driver
+    // would retry, while every status read says the outcome cannot be proved. The probes
+    // decide, and their verdict ends mutations — the retry ladder is not walked past it.
+    srv.finalize = () => json(503, { error: 'Internal', code: 'server_error' });
+    srv.status = (server) => {
+      server.statuses += 1;
+      return json(200, view({ ...server, recovery: 'unknown' }));
+    };
+
+    const error = await rejected(uploadFileInChunks(newJob(new Blob([contentOf(2500)]))));
+
+    expect(error).toBeInstanceOf(UploadUnrecoverableError);
+    expect((error as UploadUnrecoverableError).reason).toBe('recovery');
+    expect(uploadErrorKeyOf(error)).toBe('files.uploadRecoveryUnknown');
+    // Exactly one finalize ever left: the read-only probes, and nothing after them.
+    expect(finalizes()).toHaveLength(1);
+    expect(statusCalls()).toHaveLength(MAX_STATUS_PROBES);
+    expect(chunkCalls).toHaveLength(3);
+  });
+
+  it('stops after unknown status following a chunk network failure — nothing re-sent', async () => {
+    resetServer(2500, 1024);
+    // The bytes may or may not have landed, and every read says the journal cannot prove
+    // the outcome. The run stops there: this chunk is not re-sent, and no later chunk is
+    // started on a prefix nobody can confirm.
+    chunkPlans = [droppedConnection];
+    srv.status = (server) => {
+      server.statuses += 1;
+      return json(200, view({ ...server, recovery: 'unknown' }));
+    };
+
+    const error = await rejected(uploadFileInChunks(newJob(new Blob([contentOf(2500)]))));
+
+    expect(error).toBeInstanceOf(UploadUnrecoverableError);
+    expect((error as UploadUnrecoverableError).reason).toBe('recovery');
+    expect(uploadErrorKeyOf(error)).toBe('files.uploadRecoveryUnknown');
+    // One chunk ever left, one attempt's worth of reads, and no mutation after them.
+    expect(chunkCalls).toHaveLength(1);
+    expect(statusCalls()).toHaveLength(MAX_STATUS_PROBES);
+    expect(finalizes()).toEqual([]);
+  });
+
+  it('fails closed on a create reply that already says the outcome cannot be proved', async () => {
+    resetServer(2500, 1024);
+    // A `201` whose body cannot prove what the job is: the identity is captured, reads-only
+    // decides, and not one chunk is ever sent at a job in doubt.
+    srv.create = (server) => {
+      server.creates += 1;
+      return json(201, view({ ...server, recovery: 'unknown' }, { uploadId: UPLOAD_ID }));
+    };
+    // Not one read can resolve it either: the probes must end in the same truth, and the
+    // run must stop there rather than falling back to a chunk on a job in doubt.
+    srv.status = (server) => {
+      server.statuses += 1;
+      return json(200, view({ ...server, recovery: 'unknown' }));
+    };
+    const job = newJob(new Blob([contentOf(2500)]));
+
+    const error = await rejected(uploadFileInChunks(job));
+
+    expect(error).toBeInstanceOf(UploadUnrecoverableError);
+    expect((error as UploadUnrecoverableError).reason).toBe('recovery');
+    expect(uploadErrorKeyOf(error)).toBe('files.uploadRecoveryUnknown');
+    expect(chunkCalls).toEqual([]);
+    expect(finalizes()).toEqual([]);
+    expect(creates()).toHaveLength(1);
+    expect(statusCalls()).toHaveLength(MAX_STATUS_PROBES);
+    // The same job — same identity, no fresh create — is what a later bounded read keeps.
+    expect(job.uploadId).toBe(UPLOAD_ID);
+    expect(job.committed).toBe(false);
+  });
+
+  it('reads a terminal answer past a chunk claiming a plausible offset, and stops', async () => {
+    resetServer(2500, 1024);
+    // A `200` carrying a terminal view whose `received` sits exactly where this chunk would
+    // have put it. The state is the answer: a plausible prefix never turns a retired job
+    // back into one that may be appended to.
+    const retired: ChunkPlan = (xhr, call) => {
+      const offset = offsetOf(call.url);
+      const length = call.body.byteLength;
+      xhr.progress(length);
+      xhr.answer(200, view({ ...srv, state: 'aborted' }, { received: offset + length }));
+    };
+    chunkPlans = [retired];
+
+    const error = await rejected(uploadFileInChunks(newJob(new Blob([contentOf(2500)]))));
+
+    expect(error).toBeInstanceOf(UploadUnrecoverableError);
+    expect((error as UploadUnrecoverableError).reason).toBe('terminal');
+    expect(uploadErrorKeyOf(error)).toBe('files.uploadRefused');
+    // One chunk, no probe, and nothing appended: the state ended the run, not the numbers.
+    expect(chunkCalls).toHaveLength(1);
+    expect(statusCalls()).toEqual([]);
+    expect(srv.received).toBe(0);
+  });
+
+  it('resumes a known job from the journal’s figure, never from a stale cached offset', async () => {
+    resetServer(2500, 1024);
+    // A failed row's manual retry: the job kept its identity, and its cached prefix (2048)
+    // is *ahead* of what the journal actually holds (1024). The journal is asked first, and
+    // only its answer is where the bytes go — never the cache.
+    const job = newJob(new Blob([contentOf(2500)]));
+    job.uploadId = UPLOAD_ID;
+    job.acknowledgedBytes = 2048;
+    srv.status = (server) => {
+      server.statuses += 1;
+      server.received = 1024;
+      return json(200, view(server));
+    };
+
+    const commit = await complete(uploadFileInChunks(job));
+
+    expect(commit).toEqual({ etag: ETag, bytes: 2500 });
+    // The stale 2048 was never sent: the first chunk went at the journal's 1024, and the
+    // second at 2048 behind it. A resume that trusted the cache would have sliced past a
+    // gap the server cannot attribute.
+    expect(offsets()).toEqual([1024, 2048]);
+    expect(creates()).toEqual([]);
+    expect(statusCalls()).toHaveLength(1);
+  });
+
+  it('resolves a row the journal already calls finalizing with reads only — no blind finalize', async () => {
+    resetServer(2500, 1024);
+    srv.received = 2500;
+    srv.state = 'finalizing';
+    const job = newJob(new Blob([contentOf(2500)]));
+    job.uploadId = UPLOAD_ID;
+    job.acknowledgedBytes = 2500;
+    // Every probe agrees the commit is the server's to finish. The client's only honest
+    // move is to say so: a second finalize would be a guess at a commit that may exist.
+    const error = await rejected(uploadFileInChunks(job));
+
+    expect(error).toBeInstanceOf(UploadUnrecoverableError);
+    expect((error as UploadUnrecoverableError).reason).toBe('recovery');
+    expect(uploadErrorKeyOf(error)).toBe('files.uploadRecoveryUnknown');
+    // Reads only, all the way through: no chunk, no create, and no second finalize fired
+    // blindly at a job the journal is already resolving.
+    expect(chunkCalls).toEqual([]);
+    expect(creates()).toEqual([]);
+    expect(finalizes()).toEqual([]);
+    expect(statusCalls().length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('stops on a manual retry whose journal can only say the outcome is unknown', async () => {
+    resetServer(2500, 1024);
+    srv.status = (server) => {
+      server.statuses += 1;
+      return json(200, view({ ...server, recovery: 'unknown' }));
+    };
+    const job = newJob(new Blob([contentOf(2500)]));
+    job.uploadId = UPLOAD_ID;
+
+    const error = await rejected(uploadFileInChunks(job));
+
+    expect(error).toBeInstanceOf(UploadUnrecoverableError);
+    expect((error as UploadUnrecoverableError).reason).toBe('recovery');
+    expect(uploadErrorKeyOf(error)).toBe('files.uploadRecoveryUnknown');
+    // The identity the retry kept is still the only one in play, and nothing went out.
+    expect(job.uploadId).toBe(UPLOAD_ID);
+    expect(job.committed).toBe(false);
+    expect(creates()).toEqual([]);
+    expect(chunkCalls).toEqual([]);
+    expect(finalizes()).toEqual([]);
+    expect(statusCalls()).toHaveLength(MAX_STATUS_PROBES);
+  });
+
+  it('refuses a committed claim whose prefix is not the whole file — Done is never shown on it', async () => {
+    resetServer(2500, 1024);
+    // Every chunk landed, the finalize answers with a conflict, and the journal's own read
+    // then claims the job is committed with a validator — but 452 bytes never reached it.
+    // A commit proof without the complete prefix behind it is refused, not reported.
+    srv.finalize = () => json(409, { error: 'Conflict', code: 'conflict' });
+    srv.status = (server) => {
+      server.statuses += 1;
+      return json(200, view({ ...server, state: 'committed', received: 2048 }));
+    };
+
+    const error = await rejected(uploadFileInChunks(newJob(new Blob([contentOf(2500)]))));
+
+    expect(error).toBeInstanceOf(UploadContractError);
+    expect((error as UploadContractError).field).toBe('received');
+    expect(uploadErrorKeyOf(error)).toBe('files.uploadBadResponse');
+    // The commit was never proven, so nothing published Done: one finalize, one read.
+    expect(finalizes()).toHaveLength(1);
+    expect(statusCalls()).toHaveLength(1);
+    expect(srv.state).toBe('open');
   });
 });
 
@@ -1099,6 +1451,112 @@ describe('a reply the client refuses to act on', () => {
   });
 });
 
+describe('an interactive challenge, and a disposal nobody may answer', () => {
+  it('answers one step-up challenge with the same bytes at the same offset, and opens no second job', async () => {
+    resetServer(2500, 1024);
+    // The first chunk is answered with the interactive challenge; the replay after the
+    // handler's verdict goes up as the *same* bytes, at the *same* offset, under the same
+    // job — the challenge was not a failure of the upload, so no attempt was spent on it.
+    chunkPlans = [refuse(403, { error: 'Forbidden', code: 'step_up_required' }), applyChunk];
+    let challenges = 0;
+    setApiHandlers({
+      onStepUpRequired: () => {
+        challenges += 1;
+        return Promise.resolve(true);
+      },
+    });
+
+    const commit = await complete(uploadFileInChunks(newJob(new Blob([contentOf(2500)]))));
+
+    expect(commit).toEqual({ etag: ETag, bytes: 2500 });
+    expect(challenges, 'the challenge was put to the operator exactly once').toBe(1);
+    // The refused attempt spent nothing: the identical slice went again — same offset,
+    // same digest — and the next two slices followed it under the one job.
+    expect(offsets()).toEqual([0, 0, 1024, 2048]);
+    expect(chunkCalls[1]!.headers['x-upload-sha256']).toBe(chunkCalls[0]!.headers['x-upload-sha256']);
+    // The CSRF header is read fresh at the replay's own `open`, from the cookie the
+    // successful step-up just re-minted.
+    expect(chunkCalls[1]!.headers['x-csrf-token']).toBeTruthy();
+    expect(creates(), 'the challenge never opened a second job').toHaveLength(1);
+    expect(statusCalls()).toEqual([]);
+  });
+
+  it('ends with the refusal when the challenge is declined, and never prompts in a loop', async () => {
+    resetServer(2500, 1024);
+    chunkPlans = [refuse(403, { error: 'Forbidden', code: 'step_up_required' })];
+    let challenges = 0;
+    setApiHandlers({
+      onStepUpRequired: () => {
+        challenges += 1;
+        // The operator declined, or closed the prompt: either way the job stops here.
+        return Promise.resolve(false);
+      },
+    });
+
+    const error = await rejected(uploadFileInChunks(newJob(new Blob([contentOf(2500)]))));
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(403);
+    // Asked once, answered once: the refusal itself ends the job — no second prompt, no
+    // attempt burned on asking the same question again.
+    expect(challenges).toBe(1);
+    expect(chunkCalls).toHaveLength(1);
+    expect(creates()).toHaveLength(1);
+    expect(statusCalls()).toEqual([]);
+  });
+
+  it('treats a second challenge on the same chunk as a refusal, not a prompt', async () => {
+    resetServer(2500, 1024);
+    chunkPlans = [
+      refuse(403, { error: 'Forbidden', code: 'step_up_required' }),
+      refuse(403, { error: 'Forbidden', code: 'step_up_required' }),
+    ];
+    let challenges = 0;
+    setApiHandlers({
+      onStepUpRequired: () => {
+        challenges += 1;
+        return Promise.resolve(true);
+      },
+    });
+
+    const error = await rejected(uploadFileInChunks(newJob(new Blob([contentOf(2500)]))));
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(403);
+    // One challenge per chunk, at most. The second 403 is the refusal it has always been.
+    expect(challenges).toBe(1);
+    expect(chunkCalls).toHaveLength(2);
+  });
+
+  it('retires silently: no sign-in drop and no step-up prompt is ever raised for it', async () => {
+    resetServer(2500, 1024);
+    let dropped = 0;
+    let challenged = 0;
+    setApiHandlers({
+      onUnauthenticated: () => {
+        dropped += 1;
+      },
+      onStepUpRequired: () => {
+        challenged += 1;
+        return Promise.resolve(true);
+      },
+    });
+    // The retirement is answered with the one reply that would raise a screen anywhere
+    // else. This call fires while a page is unmounting: there is nobody left to answer.
+    srv.abort = () => json(401, { error: 'Unauthorized', code: 'unauthenticated' });
+
+    // The failure is *reported* to the caller — the screen swallows it — but it is never
+    // turned into a screen of its own on the way out.
+    const error = await rejected(abortUpload(UUID, UPLOAD_ID));
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(401);
+    expect(dropped, 'the disposal never drops a page to sign-in').toBe(0);
+    expect(challenged, 'the disposal never puts a challenge to an operator').toBe(0);
+    expect(wire).toHaveLength(1);
+  });
+});
+
 describe('the reply contract, checked rather than cast', () => {
   const rawView = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
     received: 0,
@@ -1204,4 +1662,3 @@ describe('every failure a row can show', () => {
     expect(errorKeyOf(new NetworkError())).toBe('error.network');
   });
 });
-

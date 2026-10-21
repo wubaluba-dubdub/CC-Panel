@@ -275,13 +275,13 @@ export const en = {
   'files.phaseStalled': 'Stalled — no data is moving',
   'files.phaseFinalizing': 'Finishing',
   'files.uploadStalled':
-    'The upload stopped sending data, so this file starts again from the last point the server confirmed.',
+    'The upload stopped sending data. Trying this file again resumes from the last point the server confirmed — not from the beginning.',
   'files.uploadNoReply':
-    'The server did not answer in time. The panel asked how far the file got, and continues from there.',
+    'The server did not answer in time and could not tell the panel how far this file got. Whether its last bytes were saved is not confirmed — look in the folder before trying again.',
   'files.uploadRecoveryUnknown':
     'The panel could not prove whether this file was saved. Look in the folder before trying again.',
   'files.uploadRedirected':
-    'The server answered from an unexpected address, so the answer was refused and nothing was saved.',
+    'The server answered from an unexpected address, so the answer was refused. Whether any of these bytes were written is not confirmed — look in the folder before trying again.',
   'files.uploadInconsistent':
     'The server reported progress this upload never sent, so it stopped rather than write the wrong bytes.',
   'files.uploadBadResponse':
@@ -424,6 +424,8 @@ export const en = {
   'error.stepUpRequired': 'That action needs a fresh confirmation.',
   'error.csrfInvalid': 'The request was rejected for safety. Reload the page and try again.',
   'error.rateLimited': 'Too many requests. Try again in {seconds} seconds.',
+  /** A 429 with no usable `Retry-After`: the wait is real but its length is not known. */
+  'error.rateLimitedNoWait': 'Too many requests. Wait a moment, then try again.',
   'error.authInProgress': 'An authentication attempt is already running.',
   'error.badCredentials': 'Those credentials were not accepted.',
   'error.weakPassword': 'That password is too weak or too common.',
