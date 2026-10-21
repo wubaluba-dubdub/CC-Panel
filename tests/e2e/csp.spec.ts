@@ -1,7 +1,17 @@
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
+import {
+  expect,
+  test,
+  type BrowserContext,
+  type ConsoleMessage,
+  type Locator,
+  type Page,
+  type Request,
+  type Route,
+} from '@playwright/test';
 import { startPanel, type Panel } from './helpers.js';
 
 /**
@@ -45,6 +55,8 @@ type Totals = [cspEvents: number, cspConsole: number, pageErrors: number, noise:
 type Delta = [cspEvents: number, cspConsole: number, pageErrors: number];
 
 const SHOTS = join(homedir(), 'm22-prompts', 'm23-e2e-shots');
+/** The four screenshots this stage delivers; zipped into `m23-p6c2-ui-shots.zip` afterwards. */
+const UI_SHOTS = join(homedir(), 'm22-prompts', 'm23-p6c2-ui-shots');
 const CSP_CONSOLE = /Content Security Policy|Refused to (load|execute|apply|connect|frame)/i;
 const SLUG = 'walk-project';
 const SAVED = 'text saved by the walk';
@@ -55,11 +67,34 @@ const PERSIAN = 'گزارش-آزمایشی.txt'.normalize('NFC');
 const UPLOAD_BODY = 'uploaded by the walk\n';
 const NON_EMPTY = 'keep';
 
+/** The slow proof's file: 320KiB, so the advertised 256KiB chunk size is split in two. */
+const SLOW_FILE = 'slow-upload-payload.bin';
+const SLOW_BYTES = 320 * 1024;
+/** ~6KiB/s: the first chunk (262144 bytes) then needs ~43s of real network time. */
+const SLOW_UPLOAD_BPS = 6 * 1024;
+/** The quick Persian case's speed: figures that stay readable without a 40-second wait. */
+const RTL_FILE = 'پیشرفت-بارگذاری.bin'.normalize('NFC');
+const RTL_BYTES = 128 * 1024;
+const RTL_UPLOAD_BPS = 6 * 1024;
+/** Written into the middle of both fixtures: a console line carrying it would be body logging. */
+const BODY_MARKER = 'CHUNK-UPLOAD-BODY-MUST-NOT-BE-LOGGED';
+/** The upload list's region name, once per dictionary (`files.uploadList`). */
+const UPLOADS_EN = 'Uploads in this batch';
+const UPLOADS_FA = 'بارگذاری‌های همین دسته';
+const FILES_CAPTION_EN = 'Files with their kind, size and modification time';
+const FILES_CAPTION_FA = 'پرونده‌ها با نوع، اندازه و زمان تغییر';
+/** The English phase words `PHASE_KEYS` prints, and their Persian twins. */
+const PHASE = {
+  en: { uploading: 'Uploading', finalizing: 'Finishing', failed: 'Failed', done: 'Done' },
+  fa: { uploading: 'در حال بارگذاری', failed: 'ناموفق', done: 'انجام شد' },
+} as const;
+const RETRY_FA = 'این پرونده دوباره آزموده شود';
+
 let panel: Panel;
 let context: BrowserContext;
 let page: Page;
 /** The listing's region name, in the locale the walk is currently in. */
-let caption = 'Files with their kind, size and modification time';
+let caption = FILES_CAPTION_EN;
 let current: Step | null = null;
 let failed = false;
 const steps: Step[] = [];
@@ -69,6 +104,50 @@ const pageErrors: string[] = [];
 const noise: string[] = [];
 /** Where step 5 wrote the fixture it uploaded — outside the repo, as `payload()` promises. */
 let fixturePath: string | null = null;
+
+/**
+ * What the picker's protocol looks like **from the network**, recorded request by request.
+ *
+ * This is what turns "the UI showed a progress bar" into evidence: `create` opens a job,
+ * `chunk` carries the bytes, `finalize` commits them, and `legacy` — the old
+ * `PUT /files?path=` body upload — is the one thing the picker must never send again.
+ * Classification is by method *and* path shape, so the editor's `PUT /file?path=` (singular,
+ * a save) cannot be mistaken for a legacy upload.
+ */
+type WireKind = 'legacy' | 'create' | 'chunk' | 'status' | 'finalize' | 'abort' | 'other';
+
+interface Wire {
+  /** The step in force when the request started; `-` for the gaps between tests. */
+  readonly step: string;
+  readonly kind: WireKind;
+  /** When the request went out, and when its response came back (`null` = none yet). */
+  readonly at: number;
+  end: number | null;
+  /** The request body's size in bytes, read from Playwright — never from a header we set. */
+  bytes: number;
+  status: number | null;
+}
+
+/** Every request the page has sent, in order. Scoped per step by `wireOf`. */
+const wire: Wire[] = [];
+
+function kindOf(request: Request): WireKind {
+  const url = new URL(request.url());
+  const path = url.pathname;
+  const method = request.method();
+  if (method === 'PUT' && path.endsWith('/files') && url.searchParams.has('path')) return 'legacy';
+  if (method === 'PUT' && path.endsWith('/chunk') && path.includes('/uploads/')) return 'chunk';
+  if (method === 'POST' && path.endsWith('/uploads')) return 'create';
+  if (method === 'POST' && path.endsWith('/finalize')) return 'finalize';
+  if (method === 'POST' && path.endsWith('/abort')) return 'abort';
+  if (method === 'GET' && /\/uploads\/[^/]+$/.test(path)) return 'status';
+  return 'other';
+}
+
+/** One step's requests — or one test's, since the new cases call `startStep` too. */
+function wireOf(step: string): Wire[] {
+  return wire.filter((entry) => entry.step === step);
+}
 
 function redact(text: string): string {
   return panel.secrets().reduce((soFar, one) => soFar.split(one).join('[redacted]'), text);
@@ -101,10 +180,19 @@ async function endStep(): Promise<void> {
   expect(cspEvents, `${step.name}: securitypolicyviolation events`).toEqual([]);
   expect(cspConsole, `${step.name}: CSP console messages`).toEqual([]);
   expect(pageErrors, `${step.name}: page errors`).toEqual([]);
+  // Closed, so a request that fires *between* tests is recorded under no step at all
+  // rather than quietly inheriting this one's label.
+  current = null;
 }
 
-/** Screenshot of the page alone, but only once nothing secret is on it. */
-async function shot(name: string): Promise<void> {
+/**
+ * Screenshot of the page alone, but only once nothing secret is on it.
+ *
+ * `fullPage` is for the four screenshots this stage delivers: the upload list sits below
+ * the table, and a viewport shot of a mid-upload row would crop the very thing it is
+ * meant to show.
+ */
+async function shot(name: string, dir: string = SHOTS, fullPage = false): Promise<void> {
   const shown = await page.evaluate((values) => {
     const held = [...document.querySelectorAll('input, textarea')].filter((one) => {
       const value = (one as HTMLInputElement | HTMLTextAreaElement).value;
@@ -113,7 +201,7 @@ async function shot(name: string): Promise<void> {
     return held + values.filter((one) => document.body.innerText.includes(one)).length;
   }, [...panel.secrets()]);
   expect(shown, 'password, code or secret material must not be on screen for a screenshot').toBe(0);
-  await page.screenshot({ path: join(SHOTS, name) });
+  await page.screenshot({ path: join(dir, name), fullPage });
 }
 
 const files = (): Locator => page.getByRole('region', { name: caption });
@@ -127,6 +215,73 @@ const files = (): Locator => page.getByRole('region', { name: caption });
 const dialog = (title: string): Locator =>
   page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: title, exact: true }) });
 const row = (name: string): Locator => files().getByRole('row').filter({ hasText: name });
+/** The batch's upload list — a `<ul>` named by `files.uploadList`, in the current dictionary. */
+const uploads = (listName: string): Locator => page.getByRole('list', { name: listName });
+/** One picked file's row inside it: name, phase word, `<progress>`, bytes, percentage. */
+const uploadItem = (listName: string, name: string): Locator =>
+  uploads(listName).getByRole('listitem').filter({ hasText: name });
+const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+/** What one upload row is showing at a moment in time. */
+interface ProgressSample {
+  readonly at: number;
+  readonly value: number;
+  readonly max: number;
+  readonly phase: string;
+  readonly counts: string;
+  readonly percent: string;
+}
+
+/**
+ * The row's figures as the operator would read them, pulled straight out of the DOM:
+ * the native `<progress>` value, the phase word, `{sent} of {total}` and the percentage.
+ *
+ * `null` when no row is on screen (yet). Nothing here dispatches an event or writes a
+ * value — the test observes, it does not manufacture, progress.
+ */
+async function sampleProgress(): Promise<ProgressSample | null> {
+  const read = await page.evaluate(() => {
+    const bar = document.querySelector('progress.files-upload-progress');
+    if (!(bar instanceof HTMLProgressElement)) return null;
+    const item = bar.closest('li');
+    if (item === null) return null;
+    const words = [...item.querySelectorAll('span')];
+    const figures = words.filter((one) => one.classList.contains('mono'));
+    return {
+      value: bar.value,
+      max: bar.max,
+      phase: words[0]?.textContent ?? '',
+      counts: figures[0]?.textContent ?? '',
+      percent: figures[1]?.textContent ?? '',
+    };
+  });
+  return read === null ? null : { at: Date.now(), ...read };
+}
+
+/**
+ * Chromium's own network emulation, as the two throttled cases use it.
+ *
+ * `uploadThroughput` slows the request *body* down — real bytes, over the real socket, to
+ * the real server this suite boots — while `downloadThroughput: -1` leaves responses alone,
+ * so a 320KiB upload crawls at ~6KiB/s and the page's own reads do not. `restore()` turns
+ * the throttle off again and is called from each case's `finally`, whatever happened before.
+ */
+async function openThrottle(): Promise<{
+  slow: (bytesPerSecond: number) => Promise<void>;
+  restore: () => Promise<void>;
+}> {
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Network.enable');
+  const slow = async (bytesPerSecond: number): Promise<void> => {
+    await cdp.send('Network.emulateNetworkConditions', {
+      offline: false,
+      latency: 0,
+      downloadThroughput: -1,
+      uploadThroughput: bytesPerSecond,
+    });
+  };
+  return { slow, restore: () => slow(-1) };
+}
 const flash = async (text: string): Promise<void> => {
   await expect(page.getByText(text, { exact: true })).toBeVisible();
 };
@@ -149,9 +304,68 @@ function projectUuid(): string {
   return uuid.toLowerCase();
 }
 
+/**
+ * The project's Files page — reached again if this case is not running in the worker
+ * that walked there.
+ *
+ * Playwright retires a worker whenever it must, and a fresh worker runs `beforeAll`
+ * again: a new panel, a new context, a page still on `about:blank`. The three cases this
+ * stage added run *after* the nine-step walk, so they cannot assume its address — and a
+ * locator aimed at an empty document waits forever instead of failing. Signing in and
+ * opening `SLUG` is exactly what steps 1 and 2 do; on the usual path (the same worker,
+ * the address already on a project) this returns after reading the URL.
+ */
+async function ensureProject(): Promise<void> {
+  if (/\/projects\/[0-9a-f-]+/i.test(page.url())) return;
+  await page.goto(panel.baseUrl);
+  const signIn = page.getByRole('heading', { name: 'Sign in' });
+  const shell = page.getByRole('navigation', { name: 'Control Panel' });
+  // Either face of the panel, polled rather than raced, so no promise is left to reject.
+  await expect
+    .poll(
+      async () =>
+        (await signIn.isVisible().catch(() => false)) ||
+        (await shell.isVisible().catch(() => false)),
+      { timeout: 15_000, message: 'the panel must show its sign-in form or its shell' },
+    )
+    .toBe(true);
+  if (await signIn.isVisible().catch(() => false)) {
+    // A fresh context carries no session, so this is the normal fresh-worker path.
+    await page.locator('#username').fill(panel.username);
+    await page.locator('#password').fill(panel.password);
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(page.getByRole('heading', { name: 'Second factor' })).toBeVisible();
+    await page.locator('#code').fill(panel.code());
+    await page.getByRole('button', { name: 'Verify' }).click();
+    await expect(shell).toBeVisible();
+  }
+  await page.getByRole('link', { name: 'Projects' }).click();
+  await expect(page.getByRole('heading', { name: 'Projects' })).toBeVisible();
+  const project = page.getByRole('link', { name: SLUG, exact: true });
+  const empty = page.getByText('No projects yet. Create the first one.', { exact: true });
+  await expect
+    .poll(
+      async () =>
+        (await project.isVisible().catch(() => false)) ||
+        (await empty.isVisible().catch(() => false)),
+      { timeout: 15_000, message: 'the project list must show the project or the empty state' },
+    )
+    .toBe(true);
+  if (!(await project.isVisible().catch(() => false))) {
+    await page.getByLabel('Name').fill(SLUG);
+    await page.getByRole('button', { name: 'Create a project', exact: true }).click();
+    await flash(`Created ${SLUG}.`);
+  }
+  await project.click();
+  await expect(page.getByRole('heading', { name: SLUG, exact: true })).toBeVisible();
+  // Files, by its name in whichever dictionary this panel starts in.
+  await page.getByRole('tab', { name: /^(Files|پرونده‌ها)$/u }).click();
+}
+
 test.beforeAll(async ({ browser }) => {
   panel = await startPanel();
   await mkdir(SHOTS, { recursive: true });
+  await mkdir(UI_SHOTS, { recursive: true });
   context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   // Before the first navigation: the event listener, installed in every document.
   await context.addInitScript(() => {
@@ -193,6 +407,39 @@ test.beforeAll(async ({ browser }) => {
     else if (message.type() === 'warning') noise.push(`[warning] ${text}`);
   });
   page.on('pageerror', (error) => pageErrors.push(redact(error.message)));
+  /**
+   * Every request, for the protocol assertions: when it went out, how big its body was
+   * and what it answered.
+   *
+   * `postDataBuffer` is read asynchronously and only to be compared against a number the
+   * test already knows — no URL, header or body is printed anywhere, and the entries are
+   * labelled with the step in force so each case can ask for its own.
+   */
+  const inFlight = new Map<Request, Wire>();
+  /** `postDataBuffer()` is synchronous: whatever it can give is all it will ever give. */
+  const bodyBytes = (request: Request): number => request.postDataBuffer()?.length ?? 0;
+  page.on('request', (request) => {
+    const entry: Wire = {
+      step: current?.name ?? '-',
+      kind: kindOf(request),
+      at: Date.now(),
+      end: null,
+      bytes: bodyBytes(request),
+      status: null,
+    };
+    wire.push(entry);
+    inFlight.set(request, entry);
+  });
+  page.on('response', (response) => {
+    const request = response.request();
+    const entry = inFlight.get(request);
+    if (entry === undefined) return;
+    // Read again on the way out: a body Playwright could not hand over when the request
+    // started is the only other moment it can be asked for.
+    if (entry.bytes === 0) entry.bytes = bodyBytes(request);
+    entry.end = Date.now();
+    entry.status = response.status();
+  });
 });
 
 test.afterEach(async ({}, testInfo) => {
@@ -311,9 +558,24 @@ test('step 5 — upload a file whose name is Persian', async () => {
   fixturePath = await panel.payload(PERSIAN, UPLOAD_BODY);
   await page.locator('input[type="file"]').setInputFiles(fixturePath);
   await flash('1 uploaded');
-  await expect(page.getByRole('list', { name: 'Uploads in this batch' })).toContainText('Done');
+  await expect(uploadItem(UPLOADS_EN, PERSIAN)).toContainText(PHASE.en.done);
   await expect(row(PERSIAN)).toBeVisible();
   await shot('05-upload-persian-name.png');
+
+  // What the picker put on the wire, rather than what it displayed: a job opened (metadata),
+  // a chunk carrying the bytes, a commit — and never the legacy `PUT /files?path=` body
+  // upload this stage replaced. This is the step's whole claim now.
+  const entries = wireOf('5');
+  const counted = (kind: WireKind): number => entries.filter((entry) => entry.kind === kind).length;
+  expect(counted('create'), 'POST /uploads opened the job').toBeGreaterThanOrEqual(1);
+  expect(counted('chunk'), 'the bytes went up as a chunk').toBeGreaterThanOrEqual(1);
+  expect(counted('finalize'), 'POST /finalize committed it').toBeGreaterThanOrEqual(1);
+  expect(counted('legacy'), 'the picker never sent the legacy body upload').toBe(0);
+  const chunk = entries.find((entry) => entry.kind === 'chunk');
+  if (chunk === undefined) throw new Error('the picker sent no chunk at all');
+  // The body size arrives on its own CDP round trip; polled rather than assumed.
+  await expect.poll(() => chunk.bytes).toBeGreaterThan(0);
+  expect(chunk.status, 'the chunk was accepted').toBe(200);
   await endStep();
 });
 
@@ -413,12 +675,316 @@ test('step 9 — Persian locale: dir=rtl on <html> and the listing still renders
   startStep('9');
   await page.getByRole('radio', { name: 'فارسی' }).click();
   await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
-  caption = 'پرونده‌ها با نوع، اندازه و زمان تغییر';
+  caption = FILES_CAPTION_FA;
   await page.getByRole('tab', { name: 'خلاصه', exact: true }).click();
   await page.getByRole('tab', { name: 'پرونده‌ها', exact: true }).click();
   await expect(files()).toBeVisible();
   await expect(row('notes.txt')).toBeVisible();
   await expect(row(PERSIAN)).toBeVisible();
   await shot('09-persian-rtl-listing.png');
+  await endStep();
+});
+
+/**
+ * The long proof: a real 320KiB file over a connection that really is slow.
+ *
+ * Nothing here is fulfilled, mocked or dispatched. Chromium's own network emulation
+ * (`Network.emulateNetworkConditions`, sent through CDP) throttles the request *body* to
+ * ~6KiB/s, which makes the advertised 256KiB chunk take ~43 seconds of real network time —
+ * long enough to watch the row climb while the server has acknowledged none of it.
+ *
+ * The throttle goes on only after the walk has signed in and created its project, and comes
+ * off again the moment the first chunk lands, in `finally` as well as on the happy path.
+ * The case carries its own 120s timeout, which is the figure the config already gives every
+ * test; nothing else about the suite's timing is touched.
+ */
+test('slow upload — a throttled 320KiB file, progress before the first chunk is acknowledged', async () => {
+  test.setTimeout(120_000);
+  startStep('slow');
+  /** Raw console text and page errors: held in memory for one assertion, never printed. */
+  const raw: string[] = [];
+  const onConsole = (message: ConsoleMessage): void => {
+    raw.push(message.text());
+  };
+  const onPageError = (error: Error): void => {
+    raw.push(error.message);
+  };
+  page.on('console', onConsole);
+  page.on('pageerror', onPageError);
+
+  let restoreCdp: (() => Promise<void>) | null = null;
+  let dir: string | null = null;
+  try {
+    // The walk left the panel in Persian; this case, and the screenshot it delivers, are English.
+    await ensureProject();
+    await page.getByRole('radio', { name: 'English' }).click();
+    caption = FILES_CAPTION_EN;
+    await expect(page.getByRole('tab', { name: 'Files', exact: true })).toBeVisible();
+    expect(await page.locator('html').getAttribute('dir'), 'the panel is back in ltr').not.toBe('rtl');
+
+    const throttle = await openThrottle();
+    restoreCdp = throttle.restore;
+
+    dir = await mkdtemp(join(tmpdir(), 'panel-e2e-slow-'));
+    const source = join(dir, SLOW_FILE);
+    const bytes = Buffer.alloc(SLOW_BYTES);
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = (index * 31 + 7) % 256;
+    bytes.write(BODY_MARKER, Math.floor(SLOW_BYTES / 2), 'utf8');
+    await writeFile(source, bytes);
+
+    await throttle.slow(SLOW_UPLOAD_BPS);
+    const started = Date.now();
+    await page.locator('input[type="file"]').setInputFiles(source);
+    const item = uploadItem(UPLOADS_EN, SLOW_FILE);
+
+    // Sample until the first chunk is answered: every reading taken before that moment is,
+    // by construction, progress shown before anything at all was acknowledged.
+    const deadline = Date.now() + 75_000;
+    const samples: ProgressSample[] = [];
+    let ackAt: number | null = null;
+    let screenshotTaken = false;
+    while (ackAt === null) {
+      if (Date.now() > deadline) {
+        throw new Error('the throttled file never had its first chunk acknowledged');
+      }
+      const sample = await sampleProgress();
+      if (sample !== null) samples.push(sample);
+      expect(sample?.phase, 'the row did not fail while its first chunk was in flight').not.toBe(
+        PHASE.en.failed,
+      );
+      if (sample !== null && !screenshotTaken && sample.value >= 0.1 && sample.phase === PHASE.en.uploading) {
+        await shot('en-progress.png', UI_SHOTS, true);
+        screenshotTaken = true;
+      }
+      const landed = wireOf('slow').find((entry) => entry.kind === 'chunk' && entry.status !== null);
+      if (landed !== undefined) ackAt = landed.end ?? landed.at;
+      if (ackAt === null) await sleep(500);
+    }
+    expect(screenshotTaken, 'an English progress screenshot was taken mid-upload').toBe(true);
+
+    // Released on the happy path too, so the wait for `Done` is not itself throttled.
+    await restoreCdp();
+
+    await expect(item).toContainText(PHASE.en.done);
+    await flash('1 uploaded');
+    await expect(row(SLOW_FILE)).toBeVisible();
+    await shot('completed.png', UI_SHOTS, true);
+
+    // What the wire says, independently of what the row said.
+    const entries = wireOf('slow');
+    const chunks = entries.filter((entry) => entry.kind === 'chunk');
+    const settled = chunks.filter((entry) => entry.status !== null && entry.end !== null);
+    expect(chunks.length, 'the file went up in at least two protocol chunks').toBeGreaterThanOrEqual(2);
+    expect(settled.length, 'every chunk was answered').toBe(chunks.length);
+    const longestChunkMs = Math.max(...settled.map((entry) => (entry.end ?? entry.at) - entry.at));
+    expect(longestChunkMs, 'the slowest chunk really took over 31 seconds').toBeGreaterThanOrEqual(31_000);
+    const maxChunkBytes = Math.max(...chunks.map((entry) => entry.bytes));
+    expect(maxChunkBytes, 'the chunk bodies were read').toBeGreaterThan(0);
+    expect(maxChunkBytes, 'and none exceeded the advertised 256KiB').toBeLessThanOrEqual(262_144);
+    const legacyUploadRequests = entries.filter((entry) => entry.kind === 'legacy').length;
+    expect(legacyUploadRequests, 'the picker never fell back to PUT /files?path=').toBe(0);
+    expect(entries.filter((entry) => entry.kind === 'create').length, 'one job was opened').toBeGreaterThanOrEqual(1);
+    const finalized = entries.some((entry) => {
+      const status = entry.status;
+      return entry.kind === 'finalize' && status !== null && status >= 200 && status < 300;
+    });
+    expect(finalized, 'and the job was committed').toBe(true);
+
+    // Percentage and bytes moved while nothing had been acknowledged yet.
+    const before = samples.filter((sample) => sample.at < (ackAt ?? 0));
+    expect(before.length, 'readings taken before the first ack').toBeGreaterThanOrEqual(2);
+    const distinct = [...new Set(before.map((sample) => sample.value))];
+    expect(distinct.length, 'the percentage changed before the first ack').toBeGreaterThanOrEqual(2);
+    expect(before[before.length - 1]?.value ?? 0, 'and it moved up, never back').toBeGreaterThan(
+      before[0]?.value ?? 0,
+    );
+    expect(before.some((sample) => sample.value > 0), 'non-zero progress was on screen').toBe(true);
+    expect(
+      before.every((sample) => sample.value >= 0 && sample.value <= 1),
+      'the figure stayed a fraction of the file',
+    ).toBe(true);
+    expect(
+      before.some((sample) => sample.phase === PHASE.en.uploading),
+      'while the row said Uploading',
+    ).toBe(true);
+    expect(before.some((sample) => /\bof\b/.test(sample.counts)), 'the EN bytes line was shown').toBe(true);
+    expect(before.some((sample) => /%$/.test(sample.percent)), 'and a percentage with it').toBe(true);
+
+    // The download: the same bytes, by length and by hash.
+    await expand(SLOW_FILE);
+    const link = detail(SLOW_FILE).getByRole('link', { name: 'Download', exact: true });
+    const saved = join(dir, 'saved-by-chrome');
+    const waiting = page.waitForEvent('download', { timeout: 15_000 });
+    await link.click();
+    const download = await waiting;
+    expect(await download.failure(), 'the download finished without a failure').toBeNull();
+    await download.saveAs(saved);
+    const chromeSaved = await readFile(saved);
+    const digest = (data: Buffer): string => createHash('sha256').update(data).digest('hex');
+    const integrity = chromeSaved.equals(bytes) && digest(chromeSaved) === digest(bytes);
+    expect(integrity, 'the downloaded bytes are the bytes this case wrote').toBe(true);
+    expect(chromeSaved.length, 'and there are exactly SLOW_BYTES of them').toBe(SLOW_BYTES);
+
+    // No credential and none of the body in any console line or page error, raw as printed.
+    const leaking = raw.filter(
+      (line) => [...panel.secrets()].some((secret) => line.includes(secret)) || line.includes(BODY_MARKER),
+    );
+    expect(leaking.length, 'nothing logged a secret or the uploaded body').toBe(0);
+
+    await drainCsp();
+    const cspViolations = cspEvents.length;
+    await endStep();
+    expect(cspViolations, 'no securitypolicyviolation during the throttled upload').toBe(0);
+
+    const elapsedMs = Date.now() - started;
+    expect(elapsedMs, 'the case lasted at least as long as its slowest chunk').toBeGreaterThanOrEqual(
+      longestChunkMs,
+    );
+    // The one line this case prints: measured values only, no id, URL, name or cookie.
+    console.log(
+      `BROWSER_CHUNK_UPLOAD_TRACE ${JSON.stringify({
+        longestChunkMs,
+        elapsedMs,
+        chunkRequests: chunks.length,
+        maxChunkBytes,
+        legacyUploadRequests,
+        progressBeforeFirstAck: true,
+        finalized,
+        integrity,
+        cspViolations,
+      })}`,
+    );
+  } finally {
+    if (restoreCdp !== null) await restoreCdp().catch(() => undefined);
+    page.off('console', onConsole);
+    page.off('pageerror', onPageError);
+    if (dir !== null) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * The `finalizing` label: one quick fixture with a **test-only response hold**.
+ *
+ * The finalize reply is passed straight through — `route.continue()`, never a `fulfill`,
+ * never a fabricated server answer — just four seconds later than the network would deliver
+ * it, which is long enough for the row's own phase to be on screen and shot. It lives here
+ * rather than in the long proof precisely so that proof stays real end to end.
+ */
+test('finalizing — the commit label, held by a test-only response delay', async () => {
+  startStep('finalizing');
+  await ensureProject();
+  if ((await page.locator('html').getAttribute('dir')) === 'rtl') {
+    await page.getByRole('radio', { name: 'English' }).click();
+  }
+  caption = FILES_CAPTION_EN;
+  await expect(page.getByRole('tab', { name: 'Files', exact: true })).toBeVisible();
+  await expect(files()).toBeVisible();
+
+  const dir = await mkdtemp(join(tmpdir(), 'panel-e2e-finalizing-'));
+  const name = 'held-while-the-commit-label-shows.txt';
+  await writeFile(join(dir, name), 'body held while the label is shot\n', 'utf8');
+  let held = 0;
+  const hold = async (route: Route): Promise<void> => {
+    held += 1;
+    await sleep(4_000);
+    await route.continue();
+  };
+  await page.route('**/uploads/*/finalize', hold);
+  try {
+    await page.locator('input[type="file"]').setInputFiles(join(dir, name));
+    const item = uploadItem(UPLOADS_EN, name);
+    await expect(item).toContainText(PHASE.en.finalizing, { timeout: 10_000 });
+    await shot('finalizing.png', UI_SHOTS, true);
+    expect(held, 'the label was shown while a real finalize was still in flight').toBeGreaterThan(0);
+    await expect(item).toContainText(PHASE.en.done, { timeout: 15_000 });
+    await flash('1 uploaded');
+    await endStep();
+  } finally {
+    await page.unroute('**/uploads/*/finalize');
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Persian figures on screen, and the retry a failed row offers — both quick.
+ *
+ * The create is refused at the *network* (the request never reaches the server), so the row
+ * fails the way a real outage makes it fail, after the bounded number of attempts rather
+ * than instantly: that count is asserted. Its retry button is then clicked with the refusal
+ * lifted, and the second attempt runs against the real server, throttled to ~6KiB/s so the
+ * Persian bytes line is readable rather than a flash.
+ */
+test('rtl progress — Persian figures on screen, and the retry a failed row offers', async () => {
+  startStep('rtl');
+  // A fresh worker's panel starts in English and has no project: rebuild before Persian.
+  await ensureProject();
+  caption = FILES_CAPTION_FA;
+  await page.getByRole('radio', { name: 'فارسی' }).click();
+  await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+  await page.getByRole('tab', { name: 'پرونده‌ها', exact: true }).click();
+  await expect(files()).toBeVisible();
+
+  let restoreCdp: (() => Promise<void>) | null = null;
+  let dir: string | null = null;
+  try {
+    const throttle = await openThrottle();
+    restoreCdp = throttle.restore;
+
+    dir = await mkdtemp(join(tmpdir(), 'panel-e2e-rtl-'));
+    const source = join(dir, RTL_FILE);
+    const bytes = Buffer.alloc(RTL_BYTES);
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = (index * 17 + 3) % 256;
+    bytes.write(BODY_MARKER, Math.floor(RTL_BYTES / 2), 'utf8');
+    await writeFile(source, bytes);
+
+    let refused = 0;
+    const refuse = async (route: Route): Promise<void> => {
+      refused += 1;
+      await route.abort('failed');
+    };
+    await page.route('**/uploads', refuse);
+    await page.locator('input[type="file"]').setInputFiles(source);
+    const item = uploadItem(UPLOADS_FA, RTL_FILE);
+    await expect(item).toContainText(PHASE.fa.failed, { timeout: 20_000 });
+    expect(refused, 'the create was attempted the bounded number of times, then gave up').toBe(3);
+
+    const retry = item.getByRole('button', { name: RETRY_FA });
+    await expect(retry, 'a failed row offers its retry').toBeVisible();
+    expect(
+      await item.evaluate((element) => getComputedStyle(element).direction),
+      'the upload row lays out right to left',
+    ).toBe('rtl');
+    expect((await sampleProgress())?.value ?? -1, 'and a failed row claims no progress').toBe(0);
+
+    // Lift the refusal and slow the second attempt down, so its figures are readable.
+    await page.unroute('**/uploads', refuse);
+    await throttle.slow(RTL_UPLOAD_BPS);
+    await retry.click();
+
+    const deadline = Date.now() + 20_000;
+    let mid: ProgressSample | null = null;
+    while (Date.now() < deadline && mid === null) {
+      const sample = await sampleProgress();
+      if (sample !== null && sample.value > 0 && sample.value < 0.95 && sample.phase === PHASE.fa.uploading) {
+        mid = sample;
+      }
+      if (mid === null) await sleep(200);
+    }
+    expect(mid, 'a Persian row part-way through its file').not.toBeNull();
+    expect(mid?.counts ?? '', 'the bytes are written in Persian').toContain('از');
+    expect(mid?.percent ?? '', 'and a percentage goes with them').not.toBe('');
+    await shot('fa-progress.png', UI_SHOTS, true);
+
+    await restoreCdp();
+    await expect(item).toContainText(PHASE.fa.done, { timeout: 15_000 });
+
+    const entries = wireOf('rtl');
+    expect(entries.filter((entry) => entry.kind === 'legacy').length, 'never the legacy upload').toBe(0);
+    expect(entries.filter((entry) => entry.kind === 'chunk').length, 'the retry went up in chunks').toBeGreaterThanOrEqual(1);
+  } finally {
+    if (restoreCdp !== null) await restoreCdp().catch(() => undefined);
+    await page.unroute('**/uploads').catch(() => undefined);
+    if (dir !== null) await rm(dir, { recursive: true, force: true });
+  }
   await endStep();
 });

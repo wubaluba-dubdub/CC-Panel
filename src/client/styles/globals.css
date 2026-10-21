@@ -713,9 +713,44 @@ bdi {
 .files-upload-row {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: var(--s2);
   font-size: var(--text-sm);
+}
+
+/*
+ * The bar, as a native `<progress>` rather than a div with a fill inside it.
+ *
+ * The element itself carries `role="progressbar"`, the value and the maximum the
+ * accessibility tree reads, and the platform's own reduced-motion behaviour — three things a
+ * styled `<div>` would have to be given by hand and would eventually be given wrongly. What
+ * is left over to style is the track and the fill, and only with tokens: the fill is the
+ * accent because it is a value on its way to completion, and a second colour here would be a
+ * second meaning for the same bar.
+ */
+.files-upload-progress {
+  appearance: none;
+  inline-size: var(--side-w);
+  block-size: var(--gauge-h);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  overflow: hidden;
+}
+
+.files-upload-progress::-webkit-progress-bar {
+  background: var(--surface-raised);
+  border-radius: var(--radius-pill);
+}
+
+.files-upload-progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: var(--radius-pill);
+}
+
+.files-upload-progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: var(--radius-pill);
 }
 
 /* The editor, below the listing: its own label, not `.field` — that measure caps a password. */

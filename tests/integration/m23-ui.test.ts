@@ -40,6 +40,9 @@ function client(relative: string): string {
   return code(clientFiles(new RegExp(`^${name.replace('.', '\\.')}$`))[0]!);
 }
 
+/** The escape hatch the chunked upload is allowed — and only allowed — in one module. */
+const XHR = /\bXMLHttpRequest\b/;
+
 /** The editor's conflict branch, as source: everything a `412` puts on screen, and nothing else. */
 function conflictBlock(source: string): string {
   return /if \(phase === 'conflict' && conflict !== null\)[\s\S]*?\n  }/.exec(source)?.[0] ?? '';
@@ -76,9 +79,15 @@ describe('M2.3 — the file browser keeps to its own side of the wire', () => {
     expect(readers).toEqual(['lib/api.ts', 'lib/router.tsx']);
   });
 
-  /** The escape hatches the panel does not have, each one a decision made at write time. */
+  /**
+   * The escape hatches the panel does not have, each one a decision made at write time.
+   *
+   * `XMLHttpRequest` is deliberately not in this list: the chunked upload needs a primitive
+   * `fetch` does not offer — a request whose binary body reports its own progress — and the
+   * rule for it is *where* it may appear, which the next test states as an allowlist rather
+   * than a ban. Everything below is banned everywhere, in every module.
+   */
   const FORBIDDEN: [string, RegExp][] = [
-    ['XMLHttpRequest', /\bXMLHttpRequest\b/],
     ['window.confirm/alert/prompt', /\bwindow\.(?:confirm|alert|prompt)\s*\(/],
     ['eval(', /\beval\s*\(/],
     ['new Function', /\bnew\s+Function\s*\(/],
@@ -98,6 +107,19 @@ describe('M2.3 — the file browser keeps to its own side of the wire', () => {
       }
     }
     expect(offenders).toEqual([]);
+  });
+
+  it('opens the one XHR the binary chunk body needs, in the API layer and nowhere else', () => {
+    // `fetch` cannot report a request body on its way out, and it cannot refuse a redirect
+    // after following one. Both facts are argued once, in `lib/api.ts`; this is the scan that
+    // keeps that argument true — the primitive exists in exactly one module.
+    const offenders = sources()
+      .filter((scan) => XHR.test(scan.body))
+      .map((scan) => scan.rel);
+    expect(offenders).toEqual(['lib/api.ts']);
+    // The module that holds it is the module that builds every request, so the screen that
+    // renders progress never reaches for a transport of its own.
+    expect(client('pages/files/FileBrowser.tsx')).not.toMatch(XHR);
   });
 
   it('scans patterns that are not vacuous', () => {
@@ -120,6 +142,9 @@ describe('M2.3 — the file browser keeps to its own side of the wire', () => {
     for (const [label, pattern] of FORBIDDEN) {
       expect(pattern.test(sample), `${label} — the pattern matches nothing`).toBe(true);
     }
+    // The allowlisted primitive has to keep matching too: a rule narrowed to one module is
+    // still a rule that has to be able to fail somewhere else.
+    expect(XHR.test(sample), 'XMLHttpRequest — the pattern matches nothing').toBe(true);
   });
 
   it('sends If-Match with the editor’s save, and never an unconditional write', () => {

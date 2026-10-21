@@ -11,6 +11,34 @@ import type {
   UpdateProjectRequest,
 } from '../../shared/types.js';
 import { isErrorCode } from '../../shared/types.js';
+import {
+  MAX_ATTEMPTS,
+  MAX_AUTO_RETRY_AFTER_SECONDS,
+  MAX_STATUS_PROBES,
+  RETRY_BACKOFF_MS,
+  UploadAmbiguousError,
+  UploadContractError,
+  UploadDeadlineError,
+  UploadPauseGate,
+  UploadRateLimited,
+  UploadRedirectError,
+  UploadStalledError,
+  UploadUnrecoverableError,
+  abortError,
+  abortableDelay,
+  chunkLength,
+  isAbortError,
+  isRetryableUploadFailure,
+  parseUploadCommit,
+  parseUploadView,
+  sentWithinChunk,
+  sha256Hex,
+  type ChunkUploadJob,
+  type UploadCommit,
+  uploadFigures,
+  type UploadProgress,
+  type UploadView,
+} from './upload-state.js';
 
 /**
  * The only place in the client that speaks HTTP.
@@ -283,13 +311,30 @@ async function sendRaw<T>(
  * second error on top of the first.
  */
 async function codeOf(response: Response): Promise<ErrorCode> {
+  let body = '';
   try {
-    const body = (await response.json()) as ErrorResponse;
-    if (isErrorCode(body.code)) return body.code;
+    body = await response.text();
+  } catch {
+    /* a body that cannot be read is judged on its status alone */
+  }
+  return codeFrom(response.status, body);
+}
+
+/**
+ * The same judgment, for a reply that did not arrive through {@link perform}.
+ *
+ * The chunked upload reads its bodies out of an `XMLHttpRequest`, which hands over text
+ * rather than a `Response` — so the mapping from a status (and a body's own `code`) to the
+ * closed set lives once, and a `409` on a chunk is the same `exists` the editor's `409` is.
+ */
+function codeFrom(status: number, body: string): ErrorCode {
+  try {
+    const parsed = JSON.parse(body) as ErrorResponse | null;
+    if (parsed !== null && isErrorCode(parsed.code)) return parsed.code;
   } catch {
     /* not JSON, or empty */
   }
-  switch (response.status) {
+  switch (status) {
     case 400:
       return 'bad_request';
     case 401:
@@ -487,4 +532,652 @@ export function deleteFile(uuid: string, path: string): Promise<void> {
  */
 export function fileDownloadUrl(uuid: string, path: string): string {
   return `${basePath()}/api/projects/${encodeURIComponent(uuid)}/download?path=${encodeURIComponent(path)}`;
+}
+
+// ── The chunked upload (M2.3 P6c2) ──────────────────────────────────────────
+//
+// {@link uploadFile} stays exactly what it was: one `PUT`, used by "New file" and by anything
+// that writes a body it already holds in memory. What follows is the *other* way a file gets
+// into the workspace, and it is the only one the picker uses: `POST /uploads` opens a job,
+// `PUT /uploads/:id/chunk?offset=` appends one advertised slice at a time, `POST
+// /uploads/:id/finalize` commits it, and `POST /uploads/:id/abort` retires a job that will
+// never be committed. The five routes and their bodies are `src/server/routes/uploads.ts`.
+//
+// ── Why the binary body alone may use XMLHttpRequest ─────────────────────────
+//
+// `fetch` cannot report the progress of an upload: it resolves when the *response* arrives,
+// and there is no event between "the body was handed over" and "the server answered". A
+// percentage the operator can trust therefore needs `xhr.upload`'s progress events, which is
+// the single reason this file constructs an `XMLHttpRequest` — for one `PUT` of one chunk,
+// and for nothing else. Everything else in this section is `fetch` through {@link perform},
+// so the base path, the CSRF pair, the 401 that means *sign in again*, the 403 step-up and
+// the `redirect: 'error'` rule are the same rules the rest of the panel lives by.
+//
+// ── The redirect limitation, stated rather than papered over ─────────────────
+//
+// `fetch` can refuse a redirect outright (`redirect: 'error'`). `XMLHttpRequest` cannot: it
+// follows a same-origin redirect and reports the *final* answer, with no flag to consult and
+// no event to intercept. What this transport does instead is **detect after the fact**: every
+// completed request's `responseURL` is compared against the address that was asked for, and a
+// reply whose origin, path or query differ is refused as {@link UploadRedirectError} before a
+// byte of it is believed. That is detection after a redirect happened, *not* prevention of
+// one — the bytes left the panel either way. Prevention is not available on this API; a
+// transport that could refuse one would have to be a service worker, which this panel does
+// not ship.
+//
+// ── Three budgets, and none of them is a deadline on the whole upload ────────
+//
+// 1. `CHUNK_IDLE_BUDGET_MS`: armed when a chunk's body starts, reset **only** by a strictly
+//    increasing positive `xhr.upload` `loaded`. Bytes that stop moving for the whole budget
+//    are a stalled body: the request is aborted and the chunk is retried. A slow link
+//    trickling one chunk for minutes is *progress*, and never trips this.
+// 2. `CHUNK_RESPONSE_BUDGET_MS`: armed when the body has been handed over. The reply must
+//    arrive within it. Its expiry is an **ambiguous outcome**, not a failure: the bytes may
+//    be on disk, so the job asks `GET /uploads/:id` how far the journal got.
+// 3. `UPLOAD_CONTROL_BUDGET_MS`: one budget per control request (create, status, finalize,
+//    abort), from the moment it is sent. No wall-clock deadline exists anywhere over a
+//    running upload — the file's size is not a reason to fail it.
+
+/** One control request's own response budget. */
+const UPLOAD_CONTROL_BUDGET_MS = 300_000;
+/** A chunk body that produces no payload progress for this long has stalled. */
+const CHUNK_IDLE_BUDGET_MS = 30_000;
+/** Once the body is handed over, the reply itself is bounded. */
+const CHUNK_RESPONSE_BUDGET_MS = 300_000;
+
+/** A signal nobody ever aborts, for callers that pass none. */
+const NEVER_ABORTED: AbortSignal = new AbortController().signal;
+
+/** The uploads routes, as paths. The only place a chunk URL is spelled. */
+function uploadPath(uuid: string, suffix: string): string {
+  return `/api/projects/${encodeURIComponent(uuid)}/uploads${suffix}`;
+}
+
+/** Absolute, the way `XMLHttpRequest` will resolve it: origin, base path, path. */
+function absoluteUrl(path: string): string {
+  const origin = typeof location === 'undefined' ? '' : location.origin;
+  return `${origin}${basePath()}${path}`;
+}
+
+/** The document's origin, or `''` when this is driven outside a browser. */
+function originOf(): string {
+  return typeof location === 'undefined' ? '' : location.origin;
+}
+
+/**
+ * The reply came from the address that was asked for.
+ *
+ * `responseURL` is the URL the request actually ended at, and it is the only handle
+ * `XMLHttpRequest` gives on a redirect it has already followed. Origin, path **and** query
+ * must all match: a proxy that answers the same path on another origin, or the same path with
+ * a rewritten query, is a different endpoint and its answer is not this upload's answer.
+ *
+ * Without a document origin — this transport driven from a Node test with a stub — there is
+ * no origin to compare and the path and query are the whole comparison. In a browser the
+ * origin is always compared, and an empty `responseURL` is refused outright: a reply whose
+ * address cannot be named cannot be checked.
+ */
+function sameEndpoint(finalUrl: string, requested: string): boolean {
+  if (typeof finalUrl !== 'string' || finalUrl === '') return false;
+  let got: URL;
+  let asked: URL;
+  try {
+    got = new URL(finalUrl);
+    asked = new URL(requested, `http://${originOf() === '' ? 'localhost' : originOf()}`);
+  } catch {
+    return false;
+  }
+  if (asked.pathname !== got.pathname || asked.search !== got.search) return false;
+  if (originOf() === '') return true;
+  return asked.origin === got.origin;
+}
+
+/** `Retry-After`, in whole seconds, when the header is one this client can act on. */
+function retryAfterSeconds(header: string | null): number | null {
+  if (header === null) return null;
+  const seconds = Number.parseInt(header, 10);
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+}
+
+/**
+ * Runs one control request behind a response budget.
+ *
+ * The budget is its own `AbortSignal`, joined to the caller's: a cancel stops at once, an
+ * expiry becomes {@link UploadDeadlineError} — an ambiguous outcome the driver resolves by
+ * reading status, never a failure it reports as "nothing happened".
+ */
+async function withControlBudget<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  caller: AbortSignal | undefined,
+): Promise<T> {
+  const controller = new AbortController();
+  let expired = false;
+  const timer = setTimeout(() => {
+    expired = true;
+    controller.abort();
+  }, UPLOAD_CONTROL_BUDGET_MS);
+  const cancel = (): void => controller.abort();
+  caller?.addEventListener('abort', cancel, { once: true });
+  if (caller?.aborted === true) controller.abort();
+  try {
+    return await run(controller.signal);
+  } catch (error) {
+    if (expired) throw new UploadDeadlineError('control');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    caller?.removeEventListener('abort', cancel);
+  }
+}
+
+/** One control request. `signal` is the caller's, never the budget's. */
+function controlWire(
+  method: Method,
+  path: string,
+  body: unknown,
+  caller: AbortSignal | undefined,
+): Promise<unknown> {
+  return withControlBudget(
+    (signal) => perform<unknown>({ method, path, body, options: { signal } }).then((done) => done.value),
+    caller,
+  );
+}
+
+/** `POST /uploads` — open a job, or answer an exact replay of the one this key already opened. */
+function uploadCreate(
+  uuid: string,
+  body: { path: string; bytes: number; requestId: string },
+  caller: AbortSignal | undefined,
+): Promise<unknown> {
+  return controlWire('POST', uploadPath(uuid, ''), body, caller);
+}
+
+/** `GET /uploads/:id` — the journal's own answer to "how far did it get?". */
+function uploadStatus(
+  uuid: string,
+  uploadId: string,
+  caller: AbortSignal | undefined,
+): Promise<unknown> {
+  return controlWire('GET', uploadPath(uuid, `/${encodeURIComponent(uploadId)}`), undefined, caller);
+}
+
+/** `POST /uploads/:id/finalize` — the commit, answered only once it is proven. */
+function uploadFinalize(
+  uuid: string,
+  uploadId: string,
+  caller: AbortSignal | undefined,
+): Promise<unknown> {
+  return controlWire(
+    'POST',
+    uploadPath(uuid, `/${encodeURIComponent(uploadId)}/finalize`),
+    {},
+    caller,
+  );
+}
+
+/** `POST /uploads/:id/abort` — idempotent by construction, and never sent after a finalize. */
+function uploadAbort(
+  uuid: string,
+  uploadId: string,
+  caller: AbortSignal | undefined,
+): Promise<unknown> {
+  return controlWire('POST', uploadPath(uuid, `/${encodeURIComponent(uploadId)}/abort`), {}, caller);
+}
+
+/** What one chunk `PUT` answered: its status, its body, its final address and its wait. */
+interface ChunkReply {
+  readonly status: number;
+  readonly text: string;
+  readonly responseUrl: string;
+  readonly retryAfterSeconds: number | null;
+}
+
+/**
+ * One chunk, as the only `XMLHttpRequest` in the client.
+ *
+ * Both timers are armed here and cleared on every exit path, so no timeout outlives the
+ * request it belongs to. The inactivity timer is armed at send and reset by nothing but a
+ * payload byte that moves the counter forward — a duplicate or a rewound progress event does
+ * not extend a body that has stopped.
+ */
+function sendUploadChunk(input: {
+  readonly path: string;
+  readonly body: ArrayBuffer;
+  readonly sha256: string;
+  readonly signal: AbortSignal;
+  /** The bytes this chunk has handed the network so far, strictly increasing. */
+  readonly onSent: (loaded: number) => void;
+}): Promise<ChunkReply> {
+  const url = absoluteUrl(input.path);
+  return new Promise<ChunkReply>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let responseTimer: ReturnType<typeof setTimeout> | null = null;
+    let loaded = 0;
+    let settled = false;
+    let stopReason: Error | null = null;
+
+    const clearTimers = (): void => {
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      if (responseTimer !== null) clearTimeout(responseTimer);
+      idleTimer = null;
+      responseTimer = null;
+    };
+    const forget = (): void => {
+      clearTimers();
+      xhr.upload.removeEventListener('progress', onProgress);
+      xhr.upload.removeEventListener('load', bodySent);
+      xhr.removeEventListener('load', answered);
+      xhr.removeEventListener('error', broken);
+      xhr.removeEventListener('abort', aborted);
+      input.signal.removeEventListener('abort', cancelled);
+    };
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      forget();
+      reject(error);
+    };
+    const succeed = (reply: ChunkReply): void => {
+      if (settled) return;
+      settled = true;
+      forget();
+      resolve(reply);
+    };
+    const armIdle = (): void => {
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        stopReason = new UploadStalledError();
+        try {
+          xhr.abort();
+        } catch {
+          /* nothing left to abort */
+        }
+        fail(new UploadStalledError());
+      }, CHUNK_IDLE_BUDGET_MS);
+    };
+    /** The caller's own cancel: an abort, and never a failure the row reports. */
+    const cancelled = (): void => {
+      stopReason = abortError();
+      try {
+        xhr.abort();
+      } catch {
+        /* nothing left to abort */
+      }
+      fail(abortError());
+    };
+
+    function onProgress(event: ProgressEvent): void {
+      const next = typeof event.loaded === 'number' ? event.loaded : 0;
+      // Strictly increasing and positive: a repeated event neither reports bytes nor resets
+      // the inactivity clock, because neither claim was made twice.
+      if (!(next > 0) || next <= loaded) return;
+      loaded = next;
+      armIdle();
+      input.onSent(next);
+    }
+
+    function bodySent(): void {
+      // The body is on the wire. Payload inactivity is no longer the question; the reply is.
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (responseTimer !== null) clearTimeout(responseTimer);
+      responseTimer = setTimeout(
+        () => fail(new UploadDeadlineError('response')),
+        CHUNK_RESPONSE_BUDGET_MS,
+      );
+    }
+
+    function answered(): void {
+      const status = xhr.status;
+      // `0` is "no status at all" — a dead connection, a refused socket. It is the network
+      // failure the rest of the client already names, and never a 0 the row prints.
+      if (status === 0) {
+        fail(new NetworkError());
+        return;
+      }
+      const responseUrl = typeof xhr.responseURL === 'string' ? xhr.responseURL : '';
+      if (!sameEndpoint(responseUrl, url)) {
+        fail(new UploadRedirectError());
+        return;
+      }
+      succeed({
+        status,
+        text: typeof xhr.responseText === 'string' ? xhr.responseText : '',
+        responseUrl,
+        retryAfterSeconds: retryAfterSeconds(
+          typeof xhr.getResponseHeader === 'function' ? xhr.getResponseHeader('retry-after') : null,
+        ),
+      });
+    }
+
+    function broken(): void {
+      fail(stopReason ?? new NetworkError());
+    }
+
+    function aborted(): void {
+      fail(stopReason ?? abortError());
+    }
+
+    if (input.signal.aborted) {
+      reject(abortError());
+      return;
+    }
+    input.signal.addEventListener('abort', cancelled, { once: true });
+
+    try {
+      xhr.open('PUT', url, true);
+      xhr.setRequestHeader('Accept', 'application/json');
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('X-Upload-Sha256', input.sha256);
+      // Read here rather than at batch start: a step-up or a rotation between two chunks must
+      // not send the token that was current when the batch began.
+      const token = readCsrfToken();
+      if (token !== null) xhr.setRequestHeader('X-CSRF-Token', token);
+      xhr.upload.addEventListener('progress', onProgress);
+      xhr.upload.addEventListener('load', bodySent);
+      xhr.addEventListener('load', answered);
+      xhr.addEventListener('error', broken);
+      xhr.addEventListener('abort', aborted);
+      armIdle();
+      xhr.send(input.body);
+    } catch (error) {
+      fail(error instanceof Error ? error : new NetworkError());
+    }
+  });
+}
+
+/** What one picked file's job needs from the screen while it runs. */
+export interface ChunkUploadOptions {
+  /** Cancelling stops the job at once; a blind abort is never sent on the way out. */
+  readonly signal?: AbortSignal;
+  /** The batch's shared backoff. One gate is made per batch, and per batch only. */
+  readonly gate?: UploadPauseGate;
+  /** Every change of phase or of bytes, as one set of figures that cannot double count. */
+  readonly onProgress?: (progress: UploadProgress) => void;
+}
+
+/**
+ * One picked file, end to end: create, every chunk, finalize.
+ *
+ * The `requestId` is the job's identity across every create attempt, so a create whose reply
+ * was lost is the *same* create as far as the server is concerned and answers `200` with the
+ * job that already exists rather than reserving a second one. A chunk whose outcome is not
+ * known — a stalled body, a response budget that expired, a connection that dropped — is
+ * asked about through `GET /uploads/:id` and never guessed: the offset moves only when the
+ * journal says it moved, and it may never move backwards.
+ *
+ * Nothing here opens a second job. A retry reuses this one, and the last thing this does is
+ * never an abort: once `finalize` has been attempted the outcome is the server's to state,
+ * and an abort would be a guess about a commit that may already have happened.
+ */
+export async function uploadFileInChunks(
+  job: ChunkUploadJob,
+  options: ChunkUploadOptions = {},
+): Promise<UploadCommit> {
+  const signal = options.signal ?? NEVER_ABORTED;
+  const gate = options.gate ?? new UploadPauseGate();
+  const fileBytes = job.file.size;
+
+  /** One figure set: the total, the durable prefix, and what has been handed over. */
+  let sentBytes = job.acknowledgedBytes;
+  const publish = (phase: UploadProgress['phase'], sent?: number): void => {
+    if (sent !== undefined) sentBytes = sent;
+    options.onProgress?.(uploadFigures(phase, fileBytes, job.acknowledgedBytes, sentBytes));
+  };
+
+  const throwIfCancelled = (): void => {
+    if (signal.aborted) throw abortError();
+  };
+
+  /** The shared wait both workers read: the server's `Retry-After` over the backoff ladder. */
+  const waitOf = (failure: unknown, attempt: number): number | null => {
+    if (!isRetryableUploadFailure(failure)) return null;
+    const named = (failure as { retryAfterSeconds?: unknown } | null)?.retryAfterSeconds;
+    const seconds =
+      typeof named === 'number' && Number.isFinite(named) && named >= 0 ? named : null;
+    if (seconds !== null && seconds > MAX_AUTO_RETRY_AFTER_SECONDS) {
+      // Long enough to be a decision rather than a wait: the row stops and says how long the
+      // server asked for. Truncating it would spend the next attempt on a bucket still empty.
+      throw new UploadRateLimited(seconds);
+    }
+    const rung = RETRY_BACKOFF_MS[Math.min(attempt - 1, RETRY_BACKOFF_MS.length - 1)] ?? 0;
+    return Math.max(rung, (seconds ?? 0) * 1000);
+  };
+
+  /** Bounded reconciliation: at most {@link MAX_STATUS_PROBES} reads, and one attempt each. */
+  const reconcile = async (): Promise<UploadView | null> => {
+    const uploadId = job.uploadId;
+    if (uploadId === null) return null;
+    for (let probe = 1; probe <= MAX_STATUS_PROBES; probe += 1) {
+      throwIfCancelled();
+      if (probe > 1) await abortableDelay(RETRY_BACKOFF_MS[0] ?? 0, signal);
+      let raw: unknown;
+      try {
+        raw = await uploadStatus(job.uuid, uploadId, signal);
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        // A read that is refused terminally — an unknown job, a session that is gone — is the
+        // answer, not an obstacle to probing again.
+        if (!isRetryableUploadFailure(error)) throw error;
+        continue;
+      }
+      const view = parseUploadView(raw, { bytes: fileBytes, uploadId });
+      // The server says it cannot prove the outcome. Believing it would be the guess this
+      // whole path exists to avoid, so the probe is spent and the next one is asked.
+      if (view.recovery !== undefined) continue;
+      return view;
+    }
+    return null;
+  };
+
+  /** Reads a view the reply just carried, or refuses it. A cast is not a check. */
+  const viewOf = (raw: unknown): UploadView =>
+    parseUploadView(raw, {
+      bytes: fileBytes,
+      ...(job.uploadId === null ? {} : { uploadId: job.uploadId }),
+    });
+
+  /**
+   * Moves the acknowledged prefix — or says the chunk never landed.
+   *
+   * The only two figures the journal may answer with are the offset this chunk started at
+   * (nothing was recorded) and the offset it ends at (it was). Anything else is a reply about
+   * an upload this client is not running, and stops the job rather than indexing a slice with
+   * a number the server invented.
+   */
+  const advance = (raw: unknown, offset: number, length: number): boolean => {
+    const received = viewOf(raw).received;
+    if (received === offset + length) {
+      job.acknowledgedBytes = received;
+      return true;
+    }
+    if (received === offset) return false;
+    throw new UploadUnrecoverableError('inconsistent');
+  };
+
+  /** A non-2xx chunk reply, as the closed-set failure the rest of the client already maps. */
+  const refused = (reply: ChunkReply): Error => {
+    if (reply.status === 401) handlers.onUnauthenticated?.();
+    return new ApiError(reply.status, codeFrom(reply.status, reply.text), reply.retryAfterSeconds);
+  };
+
+  /** A chunk reply's body, read as the view it claims to be — or refused, never guessed. */
+  const viewFromText = (text: string): unknown => {
+    try {
+      return text === '' ? {} : (JSON.parse(text) as unknown);
+    } catch {
+      throw new UploadContractError('view');
+    }
+  };
+
+  const create = async (): Promise<void> => {
+    let attempt = 1;
+    for (;;) {
+      throwIfCancelled();
+      let failure: unknown;
+      try {
+        const raw = await uploadCreate(
+          job.uuid,
+          { path: job.path, bytes: fileBytes, requestId: job.requestId },
+          signal,
+        );
+        const view = viewOf(raw);
+        if (view.uploadId === undefined) throw new UploadContractError('uploadId');
+        job.uploadId = view.uploadId;
+        job.chunkBytes = view.chunkBytes;
+        // A replayed create answers with the job that already exists, so the prefix it has
+        // already acknowledged is adopted rather than restarted from.
+        job.acknowledgedBytes = view.received;
+        return;
+      } catch (error) {
+        failure = error;
+      }
+      if (isAbortError(failure)) throw failure;
+      const wait = waitOf(failure, attempt);
+      if (wait === null || attempt >= MAX_ATTEMPTS) throw failure;
+      publish('retrying', job.acknowledgedBytes);
+      gate.pause(wait);
+      await gate.wait(signal);
+      attempt += 1;
+    }
+  };
+
+  const sendChunk = async (offset: number, length: number): Promise<boolean> => {
+    const uploadId = job.uploadId;
+    if (uploadId === null) throw new UploadContractError('uploadId');
+    // Sliced and hashed once per chunk, outside the attempt loop: a retry retransmits the
+    // very same bytes, which is what makes a duplicate chunk answerable from the ledger.
+    const body = await job.file.slice(offset, offset + length).arrayBuffer();
+    const digest = await sha256Hex(body);
+    const path = `${uploadPath(job.uuid, `/${encodeURIComponent(uploadId)}/chunk`)}?offset=${offset}`;
+
+    let attempt = 1;
+    for (;;) {
+      throwIfCancelled();
+      publish('uploading', job.acknowledgedBytes);
+      let failure: unknown;
+      let applied: boolean | null = null;
+      try {
+        const reply = await sendUploadChunk({
+          path,
+          body,
+          sha256: digest,
+          signal,
+          onSent: (loaded) =>
+            publish('uploading', sentWithinChunk(job.acknowledgedBytes, loaded, length)),
+        });
+        if (reply.status >= 200 && reply.status < 300) {
+          applied = advance(viewFromText(reply.text), offset, length);
+        } else {
+          failure = refused(reply);
+        }
+      } catch (error) {
+        failure = error;
+      }
+
+      if (applied === true) return true;
+
+      if (!(failure instanceof Error)) {
+        // A `200` that did not move the journal is the same unknown outcome a lost reply is.
+        failure = new UploadAmbiguousError('chunk');
+      }
+      if (isAbortError(failure)) throw failure;
+      if (failure instanceof UploadStalledError) publish('stalled', job.acknowledgedBytes);
+
+      // The bytes may have landed. The offset is never advanced on a hunch: the journal is
+      // asked, and only its answer moves anything.
+      if (
+        failure instanceof UploadStalledError ||
+        failure instanceof UploadDeadlineError ||
+        failure instanceof UploadAmbiguousError ||
+        failure instanceof NetworkError
+      ) {
+        publish('waiting', job.acknowledgedBytes);
+        const view = await reconcile();
+        if (view !== null && advance(view, offset, length)) return true;
+      }
+
+      const wait = waitOf(failure, attempt);
+      if (wait === null || attempt >= MAX_ATTEMPTS) throw failure;
+      publish('retrying', job.acknowledgedBytes);
+      gate.pause(wait);
+      await gate.wait(signal);
+      attempt += 1;
+    }
+  };
+
+  const finalize = async (): Promise<UploadCommit> => {
+    const uploadId = job.uploadId;
+    if (uploadId === null) throw new UploadContractError('uploadId');
+    job.finalizeAttempted = true;
+    let attempt = 1;
+    for (;;) {
+      throwIfCancelled();
+      publish('finalizing', fileBytes);
+      let failure: unknown;
+      let commit: UploadCommit | null = null;
+      try {
+        const raw = await uploadFinalize(job.uuid, uploadId, signal);
+        commit = parseUploadCommit(raw, fileBytes);
+      } catch (error) {
+        failure = error;
+      }
+      if (commit !== null) {
+        job.committed = true;
+        return commit;
+      }
+      if (!(failure instanceof Error)) throw new UploadContractError('commit');
+      if (isAbortError(failure)) throw failure;
+
+      // A lost reply is not a failed commit. The only proof this protocol has is a proven
+      // commit, and status is what says whether it happened while nobody was looking.
+      const view = await reconcile();
+      if (view !== null && view.state === 'committed' && view.etag !== undefined) {
+        const proven = parseUploadCommit({ etag: view.etag, bytes: view.bytes }, fileBytes);
+        job.committed = true;
+        return proven;
+      }
+      if (view !== null && (view.state === 'aborted' || view.state === 'expired')) {
+        throw new UploadUnrecoverableError('terminal');
+      }
+
+      const wait = waitOf(failure, attempt);
+      if (wait === null || attempt >= MAX_ATTEMPTS) throw failure;
+      publish('retrying', fileBytes);
+      gate.pause(wait);
+      await gate.wait(signal);
+      attempt += 1;
+    }
+  };
+
+  publish('preparing', job.acknowledgedBytes);
+  if (job.uploadId === null) await create();
+  for (;;) {
+    const length = chunkLength(fileBytes, job.acknowledgedBytes, job.chunkBytes);
+    if (length === 0) break;
+    const applied = await sendChunk(job.acknowledgedBytes, length);
+    if (!applied) break;
+  }
+  const commit = await finalize();
+  publish('done', fileBytes);
+  return commit;
+}
+
+/**
+ * Retires a job that will never be committed.
+ *
+ * Called by the screen only while `finalizeAttempted` is false: after a finalize has been
+ * *attempted*, the commit may have happened and an abort would be a guess about it. The
+ * failure is deliberately swallowed by the caller — this is a courtesy to the server's
+ * journal, and the row has already stopped.
+ */
+export async function abortUpload(
+  uuid: string,
+  uploadId: string,
+  caller?: AbortSignal,
+): Promise<void> {
+  await uploadAbort(uuid, uploadId, caller);
 }

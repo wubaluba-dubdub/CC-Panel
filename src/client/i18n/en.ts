@@ -260,12 +260,33 @@ export const en = {
   'files.create': 'Create',
   'files.upload': 'Upload files',
   'files.uploadHint':
-    'One request per file, in the folder you are looking at. The name each file arrives with is the name it is saved under.',
+    'Files are uploaded in chunks, two at a time, into the folder you are looking at. Each row shows that file’s own progress, and the name it arrives with is the name it is saved under.',
   'files.statusWaiting': 'Waiting',
   'files.statusUploading': 'Uploading',
   'files.statusDone': 'Done',
   'files.statusFailed': 'Failed',
   'files.uploadList': 'Uploads in this batch',
+  'files.uploadProgress': 'Upload progress',
+  'files.uploadBytes': '{sent} of {total}',
+  'files.uploadRetry': 'Try this file again',
+  'files.phasePreparing': 'Preparing',
+  'files.phaseWaiting': 'Waiting for the server',
+  'files.phaseRetrying': 'Retrying',
+  'files.phaseStalled': 'Stalled — no data is moving',
+  'files.phaseFinalizing': 'Finishing',
+  'files.uploadStalled':
+    'The upload stopped sending data, so this file starts again from the last point the server confirmed.',
+  'files.uploadNoReply':
+    'The server did not answer in time. The panel asked how far the file got, and continues from there.',
+  'files.uploadRecoveryUnknown':
+    'The panel could not prove whether this file was saved. Look in the folder before trying again.',
+  'files.uploadRedirected':
+    'The server answered from an unexpected address, so the answer was refused and nothing was saved.',
+  'files.uploadInconsistent':
+    'The server reported progress this upload never sent, so it stopped rather than write the wrong bytes.',
+  'files.uploadBadResponse':
+    'The server answered with something this panel cannot read, so the answer was refused.',
+  'files.uploadRefused': 'The server refused this upload, and nothing more was sent.',
   'files.download': 'Download',
   'files.rename': 'Rename',
   'files.renameTitle': 'Rename {name}',

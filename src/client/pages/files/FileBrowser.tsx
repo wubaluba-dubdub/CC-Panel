@@ -4,12 +4,14 @@ import { DataTable, type DataRow } from '../../components/Table.js';
 import { Time } from '../../components/Time.js';
 import { useLocale } from '../../i18n/index.js';
 import {
+  abortUpload,
   deleteFile,
   fileDownloadUrl,
   listFiles,
   makeDir,
   renameFile,
   uploadFile,
+  uploadFileInChunks,
 } from '../../lib/api.js';
 import {
   actionsFor,
@@ -21,7 +23,18 @@ import {
   mergeEntries,
   parentPath,
 } from '../../lib/files.js';
-import { formatBytes } from '../../lib/format.js';
+import { formatBytes, formatPercent } from '../../lib/format.js';
+import {
+  UploadPauseGate,
+  UploadRateLimited,
+  abortableDelay,
+  isAbortError,
+  newChunkUploadJob,
+  progressFraction,
+  uploadErrorKeyOf,
+  type ChunkUploadJob,
+  type UploadProgress,
+} from '../../lib/upload-state.js';
 import { FILES_TABLE, type FileColumnKey } from '../../lib/table.js';
 import { FileEditor } from './FileEditor.js';
 import type { TranslationKey } from '../../i18n/en.js';
@@ -37,8 +50,8 @@ import type { FileEntry, FileKind } from '../../../shared/types.js';
  * both live in `lib/files.ts` where they are unit-tested. Anything that would discard the
  * editor's text goes through `route()`, which asks the leave question only when the text is
  * at stake; `checkName` refuses a bad name in the dialog, while the server is still asked
- * every time. Uploads are one `PUT` per file, two at a time, into the folder on screen when
- * the picker opened, and each file reports its own outcome.
+ * every time. Uploads are chunked: two files at a time, each one job the server opens,
+ * appends and commits, with that file's own byte count and phase on its own row.
  */
 export function FileBrowser({
   uuid,
@@ -59,6 +72,8 @@ export function FileBrowser({
   const [busy, setBusy] = useState(false);
   const [pass, setPass] = useState(0);
   const [batch, setBatch] = useState<readonly UploadRow[]>([]);
+  /** A batch is running. The picker is off for its whole duration — see `onPick`. */
+  const [uploading, setUploading] = useState(false);
   const [nameDialog, setNameDialog] = useState<{ mode: NameMode; entry: FileEntry | null } | null>(null);
   const [dialogName, setDialogName] = useState('');
   const [dialogError, setDialogError] = useState<TranslationKey | null>(null);
@@ -69,10 +84,45 @@ export function FileBrowser({
   const [dirty, setDirty] = useState(false);
   const uploadInput = useRef<HTMLInputElement>(null);
   const nextUploadId = useRef(0);
+  /**
+   * The jobs behind the rows — a `File`, a server id and a durable prefix — kept **in memory
+   * and for this page only**. Nothing here is persisted, so there is no claim of resuming
+   * across a reload: a reload loses the batch and the server's own TTL reaps what no client
+   * came back for. That is the honest trade, and it is why a row's retry reuses *this* job
+   * object rather than matching a later pick by name or size.
+   */
+  const jobs = useRef(new Map<number, ChunkUploadJob>());
+  /** The running batch's own cancel: leaving the page or the project stops every worker. */
+  const batchAbort = useRef<AbortController | null>(null);
+  /** The one backoff clock both workers read, so a rate limit is not met with two retries. */
+  const batchGate = useRef<UploadPauseGate | null>(null);
+  /** When the server's own `Retry-After` runs out. A retry before it would be refused again. */
+  const cooldownUntil = useRef(0);
 
   useEffect(() => {
     onDirtyChange(dirty);
   }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    // Changing project or closing the tab stops the batch at once — an in-flight chunk is
+    // aborted rather than left to finish against a screen that is no longer showing it. What
+    // is *not* sent on the way out matters just as much: an abort is a courtesy to the
+    // server's journal, so it goes out only for a job no finalize has been attempted on. A
+    // job whose finalize was attempted keeps its outcome to itself, because the commit may
+    // already have happened and an abort would be a guess about it.
+    const jobsInFlight = jobs.current;
+    return () => {
+      const abort = batchAbort.current;
+      batchAbort.current = null;
+      abort?.abort();
+      for (const job of jobsInFlight.values()) {
+        if (job.uploadId !== null && !job.finalizeAttempted) {
+          void abortUpload(uuid, job.uploadId).catch(() => undefined);
+        }
+      }
+      jobsInFlight.clear();
+    };
+  }, [uuid]);
 
   useEffect(() => {
     let live = true;
@@ -219,64 +269,145 @@ export function FileBrowser({
     void createEntry(nameDialog.mode, check.name);
   };
 
+  /** One row's figures or message, patched by id. Every upload update goes through here. */
+  const patchRow = (id: number, patch: (row: UploadRow) => Partial<UploadRow>): void => {
+    setBatch((current) => current.map((row) => (row.id === id ? { ...row, ...patch(row) } : row)));
+  };
+
+  /** A row's own message: the upload's closed set first, then every other screen's mapping. */
+  const errorKeyFor = (failure: unknown): TranslationKey =>
+    uploadErrorKeyOf(failure) ?? errorKeyOf(failure);
+
   const onPick = (event: React.ChangeEvent<HTMLInputElement>): void => {
     const files = event.target.files;
-    if (files !== null && files.length > 0) {
-      // Read the `File` objects *before* clearing the input: emptying `value` empties the
-      // live `FileList` the getter handed over.
-      const picked = Array.from(files);
-      const target = dir;
-      const planned: UploadRow[] = picked.map((file) => {
-        const check = checkName(file.name, true);
-        return {
-          id: nextUploadId.current++,
-          name: check.ok ? check.name : baseName(file.name),
-          status: check.ok ? 'waiting' : 'failed',
-          error: check.ok ? null : 'error.invalidPath',
-        };
-      });
-      setBatch(planned);
-      void runBatch(planned, picked, target);
-    }
+    // Read the `File` objects *before* clearing the input: emptying `value` empties the
+    // live `FileList` the getter handed over.
+    const picked = files === null ? [] : Array.from(files);
     // Cleared so the same file can be picked twice in a row — a browser treats an unchanged
     // value as no selection at all and fires no `change`.
     event.target.value = '';
+    // One batch at a time, and this is the second half of that rule: a selection that
+    // arrives while a batch runs is refused rather than queued behind it. Two rows with the
+    // same name writing the same folder is a race the operator was never asked to run.
+    if (picked.length === 0 || uploading) return;
+
+    const target = dir;
+    const planned: UploadRow[] = picked.map((file) => {
+      const id = nextUploadId.current++;
+      const check = checkName(file.name, true);
+      if (!check.ok) {
+        // Refused here, before a request is opened: the name is the one thing the dialog
+        // already knows the answer for, and a job opened under a name the server will refuse
+        // would fail after spending a create on it.
+        return {
+          id,
+          name: baseName(file.name),
+          progress: { totalBytes: file.size, acknowledgedBytes: 0, sentBytes: 0, phase: 'failed' },
+          error: 'error.invalidPath',
+          errorSeconds: null,
+        };
+      }
+      jobs.current.set(id, newChunkUploadJob({ uuid, path: joinPath(target, check.name), file }));
+      return {
+        id,
+        name: check.name,
+        progress: { totalBytes: file.size, acknowledgedBytes: 0, sentBytes: 0, phase: 'queued' },
+        error: null,
+        errorSeconds: null,
+      };
+    });
+    setBatch(planned);
+    void startBatch(planned);
   };
 
-  /** Two workers over one queue: two requests in flight, never one per selected file. */
+  /** Two workers over one batch: two files in flight, never one per selected file. */
   const runBatch = async (
     rows: readonly UploadRow[],
-    files: readonly File[],
-    target: string,
+    controller: AbortController,
+    gate: UploadPauseGate,
+    count: { succeeded: number },
   ): Promise<void> => {
     let next = 0;
-    let succeeded = 0;
-    const mark = (id: number, status: UploadStatus, error: TranslationKey | null = null): void => {
-      setBatch((current) =>
-        current.map((row) => (row.id === id ? { ...row, status, error } : row)),
-      );
-    };
     const worker = async (): Promise<void> => {
       for (;;) {
         const index = next;
         next += 1;
-        if (index >= rows.length) return;
         const row = rows[index];
-        const file = files[index];
-        if (row === undefined || file === undefined || row.error !== null) continue;
-        mark(row.id, 'uploading');
+        if (row === undefined) return;
+        const job = jobs.current.get(row.id);
+        if (job === undefined || row.error !== null) continue;
+        patchRow(row.id, (current) => ({ progress: { ...current.progress, phase: 'preparing' } }));
+        // The server's own wait is honoured *before* anything is sent: a retry that ignored
+        // `Retry-After` would be refused for the reason the last one was, and would spend the
+        // attempt it was trying to save.
+        const warm = cooldownUntil.current - Date.now();
+        if (warm > 0) {
+          patchRow(row.id, (current) => ({ progress: { ...current.progress, phase: 'retrying' } }));
+          try {
+            await abortableDelay(warm, controller.signal);
+          } catch {
+            continue;
+          }
+        }
         try {
-          await uploadFile(uuid, joinPath(target, row.name), file);
-          succeeded += 1;
-          mark(row.id, 'done');
-        } catch (err) {
-          mark(row.id, 'failed', errorKeyOf(err));
+          await uploadFileInChunks(job, {
+            signal: controller.signal,
+            gate,
+            onProgress: (progress) => patchRow(row.id, () => ({ progress })),
+          });
+          count.succeeded += 1;
+          patchRow(row.id, (current) => ({ progress: { ...current.progress, phase: 'done' } }));
+        } catch (failure) {
+          // The page is going away: the row it would have been written on is going with it.
+          if (isAbortError(failure)) continue;
+          const wait = failure instanceof UploadRateLimited ? failure.retryAfterSeconds : null;
+          if (wait !== null) cooldownUntil.current = Date.now() + wait * 1000;
+          patchRow(row.id, (current) => ({
+            progress: { ...current.progress, phase: 'failed' },
+            error: errorKeyFor(failure),
+            errorSeconds: wait,
+          }));
         }
       }
     };
     await Promise.all([worker(), worker()]);
-    refresh();
-    setFlash(t('files.uploaded', { count: succeeded }));
+  };
+
+  /** Starts one batch — a pick, or one row's retry — and closes it the same way either time. */
+  const startBatch = async (rows: readonly UploadRow[]): Promise<void> => {
+    const controller = new AbortController();
+    const gate = batchGate.current ?? new UploadPauseGate();
+    batchAbort.current = controller;
+    batchGate.current = gate;
+    setUploading(true);
+    try {
+      const count = { succeeded: 0 };
+      await runBatch(rows, controller, gate, count);
+      // Only a committed success is worth a fresh listing. A row that failed has written
+      // nothing, and a refresh would hide the very row the operator is about to retry.
+      if (count.succeeded > 0) refresh();
+      setFlash(t('files.uploaded', { count: count.succeeded }));
+    } finally {
+      setUploading(false);
+      if (batchAbort.current === controller) {
+        batchAbort.current = null;
+        batchGate.current = null;
+      }
+    }
+  };
+
+  /** One failed file, on the operator's click: the same job, its identity kept, one more go. */
+  const retryRow = (row: UploadRow): void => {
+    const job = jobs.current.get(row.id);
+    // A name the server would refuse is refused here too: a second attempt at it would fail
+    // the way the first did, for the same reason, and cost a create to learn it.
+    if (job === undefined || row.error === 'error.invalidPath' || uploading) return;
+    patchRow(row.id, (current) => ({
+      progress: { ...current.progress, phase: 'queued' },
+      error: null,
+      errorSeconds: null,
+    }));
+    void startBatch([{ ...row, error: null }]);
   };
 
   const segments = dir === '' ? [] : dir.split('/');
@@ -352,7 +483,9 @@ export function FileBrowser({
       <div className="files-bar">
         <Button disabled={busy} onClick={() => openName('newFolder', null)}>{t('files.newFolder')}</Button>
         <Button disabled={busy} onClick={() => openName('newFile', null)}>{t('files.newFile')}</Button>
-        <Button disabled={busy} onClick={() => uploadInput.current?.click()}>{t('files.upload')}</Button>
+        <Button disabled={busy || uploading} onClick={() => uploadInput.current?.click()}>
+          {t('files.upload')}
+        </Button>
         <input ref={uploadInput} type="file" multiple hidden onChange={onPick} />
         {dir === '' ? null : (
           <Button disabled={busy} onClick={() => setDir(parentPath(dir))}>{t('files.up')}</Button>
@@ -392,13 +525,43 @@ export function FileBrowser({
 
       {batch.length === 0 ? null : (
         <ul className="files-uploads" aria-label={ts('files.uploadList')}>
-          {batch.map((row) => (
-            <li key={row.id} className="files-upload-row">
-              <bdi dir="auto">{row.name}</bdi>
-              <span>{t(STATUS_KEYS[row.status])}</span>
-              {row.error === null ? null : <span className="hint">{t(row.error)}</span>}
-            </li>
-          ))}
+          {batch.map((row) => {
+            const { sentBytes, totalBytes, phase } = row.progress;
+            // One fraction, built from the two figures that cannot double count: the durable
+            // prefix the server acknowledged, and what this chunk has handed the network. A
+            // committed row is full by definition, including a zero-byte file, whose own
+            // fraction is legitimately nothing.
+            const shown = phase === 'done' ? 1 : progressFraction(sentBytes, totalBytes);
+            const counts = ts('files.uploadBytes', {
+              sent: formatBytes(sentBytes, locale) ?? '',
+              total: formatBytes(totalBytes, locale) ?? '',
+            });
+            return (
+              <li key={row.id} className="files-upload-row">
+                <bdi dir="auto">{row.name}</bdi>
+                <span>{t(PHASE_KEYS[phase])}</span>
+                <progress
+                  className="files-upload-progress"
+                  max={1}
+                  value={shown}
+                  aria-label={ts('files.uploadProgress')}
+                  aria-valuetext={counts}
+                />
+                <span className="mono">{counts}</span>
+                <span className="mono">{formatPercent(shown, locale) ?? ''}</span>
+                {row.error === null ? null : (
+                  <span className="hint">
+                    {t(row.error, row.errorSeconds === null ? undefined : { seconds: row.errorSeconds })}
+                  </span>
+                )}
+                {row.error === null || uploading ? null : (
+                  <Button cell onClick={() => retryRow(row)}>
+                    {t('files.uploadRetry')}
+                  </Button>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
 
@@ -476,16 +639,35 @@ export function FileBrowser({
   );
 }
 
-/** Where a file in the upload batch is, in words the row prints at its end. */
-type UploadStatus = 'waiting' | 'uploading' | 'done' | 'failed';
-
+/**
+ * One file in the batch, as the row the operator watches.
+ *
+ * The figures are the driver's own — `totalBytes`, the acknowledged prefix and what has been
+ * sent — so a row can never show more than the server has confirmed plus the chunk currently
+ * on the wire, and a retry that retransmits bytes cannot make a bar climb twice.
+ */
 interface UploadRow {
   /** Stable across re-renders and across the batch's own status changes: it keys the row. */
   id: number;
   name: string;
-  status: UploadStatus;
+  progress: UploadProgress;
   error: TranslationKey | null;
+  /** The server's own `Retry-After`, when that is why the row stopped. */
+  errorSeconds: number | null;
 }
+
+/** Every phase, in the words the row prints. A new phase is a compile error here. */
+const PHASE_KEYS: Record<UploadProgress['phase'], TranslationKey> = {
+  queued: 'files.statusWaiting',
+  preparing: 'files.phasePreparing',
+  uploading: 'files.statusUploading',
+  waiting: 'files.phaseWaiting',
+  retrying: 'files.phaseRetrying',
+  stalled: 'files.phaseStalled',
+  finalizing: 'files.phaseFinalizing',
+  done: 'files.statusDone',
+  failed: 'files.statusFailed',
+};
 
 type NameMode = 'newFolder' | 'newFile' | 'rename';
 
@@ -502,11 +684,4 @@ const KIND_KEYS: Record<FileKind, TranslationKey> = {
   file: 'files.kindFile',
   symlink: 'files.kindLink',
   other: 'files.kindOther',
-};
-
-const STATUS_KEYS: Record<UploadStatus, TranslationKey> = {
-  waiting: 'files.statusWaiting',
-  uploading: 'files.statusUploading',
-  done: 'files.statusDone',
-  failed: 'files.statusFailed',
 };
