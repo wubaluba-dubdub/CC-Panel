@@ -1103,3 +1103,207 @@ test('lifecycle — a replaced batch retires its open job; leaving the page stop
     if (dir !== null) await rm(dir, { recursive: true, force: true });
   }
 });
+
+/**
+ * F3, at the keyboard: an outcome nobody can prove is protected **by the transport**, and
+ * a "try again" click lifts nothing.
+ *
+ * The server only says `recovery: 'unknown'` from its boot-crash pass, so this case
+ * **labels a fault injection**: the status route answers a fabricated unknown view for the
+ * one job under test. The injection exists to *reach* that state; every assertion about it
+ * is about the panel's real behaviour — the address-level requests the browser sent, the
+ * row the operator is shown, and the live screen on the other side of the navigation.
+ *
+ * The scenario: a job fails with no proof of its fate, the operator clicks
+ * "Try this file again", the retry's status read is deliberately slow to answer, and the
+ * page leaves for the Summary tab **before the reply exists**. The leave must send no
+ * abort — and no create, chunk or finalize either — behind the retry, and the panel must
+ * still be a working Files page afterwards, able to run a fresh batch to Done.
+ *
+ * The genuine slow-upload integrity proof is untouched by this case: it stays in the
+ * `slow` step, on the real server, with real chunk bodies.
+ */
+test('recovery — an unproved job survives a retry whose read the page left behind', async () => {
+  test.setTimeout(180_000);
+  startStep('recovery');
+  await ensureProject();
+  // The walk may have left the panel in Persian; this case speaks English.
+  if ((await page.locator('html').getAttribute('dir')) === 'rtl') {
+    await page.getByRole('radio', { name: 'English' }).click();
+  }
+  caption = FILES_CAPTION_EN;
+  await page.getByRole('tab', { name: 'Files', exact: true }).click();
+  await expect(files()).toBeVisible();
+
+  /** Every browser dialog this case would have raised — of which there may be none. */
+  const dialogs: string[] = [];
+  const onDialog = (dialog: Dialog): void => {
+    dialogs.push(`${dialog.type()}: ${dialog.message()}`);
+    void dialog.dismiss().catch(() => undefined);
+  };
+  /** The upload ids as the wire addressed them, in order: unproved, then fresh. */
+  const chunkIds: string[] = [];
+  /** The ids any courtesy retirement went out for — which must stay empty throughout. */
+  const retiredIds: string[] = [];
+  const onRequest = (request: Request): void => {
+    const path = new URL(request.url()).pathname;
+    const chunk = /\/uploads\/([^/]+)\/chunk$/.exec(path);
+    if (chunk?.[1] !== undefined && !chunkIds.includes(chunk[1])) chunkIds.push(chunk[1]);
+    if (request.method() === 'POST' && /\/uploads\/[^/]+\/abort$/.test(path)) {
+      retiredIds.push(path.split('/').at(-2) ?? '');
+    }
+  };
+  page.on('dialog', onDialog);
+  page.on('request', onRequest);
+
+  // The three switches of the labelled fault injection, flipped from the test itself.
+  /** Answer every status read with the fabricated `recovery: 'unknown'` view — on from the
+   * first byte: it is what makes the job under test one nobody can prove. */
+  let sayUnknown = true;
+  /** Hold every status read open for `HOLD_MS` before it is answered at all. */
+  let holdReads = false;
+  /** Refuse this job's chunk bodies, so the row fails before anything is proven. */
+  let refuseChunks = true;
+  const HOLD_MS = 12_000;
+  const refuse = async (route: Route): Promise<void> => {
+    if (!refuseChunks) return route.continue().catch(() => undefined);
+    await route.abort('failed');
+  };
+  const holdStatus = async (route: Route): Promise<void> => {
+    if (holdReads) await sleep(HOLD_MS);
+    if (sayUnknown) {
+      // The injected view, in the shape `parseUploadView` accepts: this file's own byte
+      // count and this job's own id, a state the journal could be holding, and the
+      // verdict under test. Anything else is a contract error, not an unknown verdict.
+      const path = new URL(route.request().url()).pathname;
+      const uploadId = path.split('/').at(-1) ?? '';
+      await route
+        .fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            uploadId,
+            bytes: 8 * 1024,
+            maxBytes: 10 * 1024 * 1024,
+            received: 0,
+            chunkBytes: 262_144,
+            state: 'open',
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            recovery: 'unknown',
+          }),
+        })
+        .catch(() => undefined);
+      return;
+    }
+    await route.continue().catch(() => undefined);
+  };
+  // Registered once and switched from the test: a route removed mid-hold would cancel the
+  // very read whose lifetime this case is about.
+  await page.route('**/uploads/*/chunk*', refuse);
+  await page.route('**/uploads/*', holdStatus);
+  /** create/chunk/finalize/abort — every request that would *change* the journal. */
+  const mutations = (): number =>
+    wireOf('recovery').filter((entry) => entry.kind !== 'status' && entry.kind !== 'other')
+      .length;
+
+  let dir: string | null = null;
+  try {
+    dir = await mkdtemp(join(tmpdir(), 'panel-e2e-recovery-'));
+
+    // ── A job nobody can prove: refused chunks, then a read that says "unknown" ─────
+    const unprovedName = 'unproved.bin';
+    await writeFile(join(dir, unprovedName), Buffer.alloc(8 * 1024, 9));
+    await page.locator('input[type="file"]').setInputFiles(join(dir, unprovedName));
+    const failedRow = uploadItem(UPLOADS_EN, unprovedName);
+    await expect(failedRow).toContainText(PHASE.en.failed, { timeout: 45_000 });
+    // The words on screen are the transport's verdict, not a generic network complaint:
+    // the panel is telling the operator it does not *know*, and saying what to do about it.
+    await expect(failedRow).toContainText('could not prove whether this file was saved');
+    refuseChunks = false;
+    expect(chunkIds, 'the unproved job opened exactly one identity').toHaveLength(1);
+    expect(
+      wireOf('recovery').filter((entry) => entry.kind === 'status'),
+      'the unknown verdict came from three bounded reads, as the contract caps them',
+    ).toHaveLength(3);
+    expect(mutations(), 'create and one refused chunk — nothing else touched the journal')
+      .toBe(2);
+    expect(retiredIds, 'a job nobody can prove is retired by nothing').toEqual([]);
+
+    // ── The manual retry: one read goes out, and the page leaves before it answers ───
+    const beforeClick = mutations();
+    holdReads = true;
+    await failedRow.getByRole('button', { name: 'Try this file again' }).click();
+    const readsBefore = wireOf('recovery').filter((entry) => entry.kind === 'status').length;
+    await expect
+      .poll(
+        () => wireOf('recovery').filter((entry) => entry.kind === 'status').length,
+        { timeout: 15_000, message: 'the retry asks the journal before it sends anything' },
+      )
+      .toBe(readsBefore + 1);
+    const heldRead = wireOf('recovery').filter((entry) => entry.kind === 'status').at(-1);
+    expect(heldRead, 'the held read is on the wire').toBeDefined();
+    expect(heldRead?.end, 'and no reply has come back for it yet').toBeNull();
+    expect(
+      mutations(),
+      'while the journal is deciding, the retry has sent no create, chunk, finalize or abort',
+    ).toBe(beforeClick);
+
+    // ── The leave, before the reply exists ──────────────────────────────────────────
+    await page.getByRole('tab', { name: 'Summary', exact: true }).click();
+    expect(
+      mutations(),
+      'leaving the page sent no mutation behind the retry',
+    ).toBe(beforeClick);
+    expect(heldRead?.end, 'the page was gone while the read was still outstanding').toBeNull();
+
+    // The held read resolves after the page is gone; the client is cancelled with it.
+    await sleep(HOLD_MS + 3_000);
+    expect(
+      mutations(),
+      'and nothing arrived behind the delayed reply either',
+    ).toBe(beforeClick);
+    expect(
+      retiredIds,
+      'the unproved job was never aborted — the hold survived the click and the leave',
+    ).toEqual([]);
+    expect(heldRead?.end, 'the reply never reached a page that had already left').toBeNull();
+
+    // ── The screen that was left behind is still a working panel ────────────────────
+    const summaryTab = page.getByRole('tab', { name: 'Summary', exact: true });
+    await expect(summaryTab, 'alive on the summary tab, not bounced to sign-in').toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    const atUuid = projectUuid();
+    await page.getByRole('tab', { name: 'Files', exact: true }).click();
+    await expect(files(), 'the Files listing comes back').toBeVisible();
+    expect(projectUuid(), 'still on the same project').toBe(atUuid);
+    await expect(
+      page.getByRole('heading', { name: 'Sign in' }),
+      'no auth dialog and no sign-in screen after the leave',
+    ).not.toBeVisible();
+    expect(dialogs, 'the retry and the leave raised no prompt for anyone').toEqual([]);
+
+    // ── And the recovered page runs a fresh batch to Done ───────────────────────────
+    const freshName = 'fresh-after-recovery.bin';
+    await writeFile(join(dir, freshName), Buffer.alloc(8 * 1024, 11));
+    await page.locator('input[type="file"]').setInputFiles(join(dir, freshName));
+    await expect(uploadItem(UPLOADS_EN, freshName)).toContainText(PHASE.en.done, {
+      timeout: 45_000,
+    });
+    expect(
+      chunkIds,
+      'the fresh batch opened its own identity: the unproved job was reused by nobody',
+    ).toHaveLength(2);
+    expect(retiredIds, 'and no job was aborted at any point in this case').toEqual([]);
+    expect(dialogs, 'not one prompt across the whole scenario').toEqual([]);
+
+    await endStep();
+  } finally {
+    page.off('dialog', onDialog);
+    page.off('request', onRequest);
+    await page.unroute('**/uploads/*/chunk*').catch(() => undefined);
+    await page.unroute('**/uploads/*').catch(() => undefined);
+    if (dir !== null) await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -226,10 +226,21 @@ describe('M2.3 — an upload batch belongs to the page that started it', () => {
     // constant, and the guard that stops it sits at the *top* of the worker's loop — before
     // the next dispatch — not after a request came back.
     expect(source).toContain('await Promise.all([worker(), worker()]);');
-    expect(
-      source.match(/mine !== owned\.current \|\| controller\.signal\.aborted/g),
-      'the loop guard appears once, at the top of the worker loop',
-    ).toHaveLength(1);
+    const guard = 'if (mine !== owned.current || controller.signal.aborted)';
+    const guards = source.split(guard).length - 1;
+    // Three, and each one is at a place that matters: the top of the loop, and the two
+    // halves of the work *after* it was awaited. A run that was displaced while it waited
+    // owns neither the row it would patch, nor the count the epilogue reads, nor the
+    // shared refs the catch would have moved.
+    expect(guards, 'the loop guard, and one guard after each awaited dispatch').toBe(3);
+    const afterSuccess = source.indexOf(guard, source.indexOf('count.succeeded += 1') - 400);
+    expect(afterSuccess).toBeGreaterThan(-1);
+    for (const mutation of ['count.succeeded += 1;', 'jobs.current.delete(row.id);', 'cooldownUntil.current = Date.now()']) {
+      const guarded = source.indexOf(guard);
+      const at = source.indexOf(mutation);
+      expect(at, `${mutation} is in the source`).toBeGreaterThan(-1);
+      expect(guarded, `${mutation} sits behind an ownership check`).toBeLessThan(at);
+    }
   });
 
   it('releases a finished row’s job, and retires only what may still be retired', () => {
@@ -238,16 +249,20 @@ describe('M2.3 — an upload batch belongs to the page that started it', () => {
     // released the moment the commit is proven — not held until the next pick replaces
     // the rows.
     expect(source).toContain('jobs.current.delete(row.id);');
-    // The cleanup's retire loop is a closed set: an open job whose outcome is still known.
-    // After a finalize was attempted, on a committed job, or on a row whose last failure
-    // left its outcome unconfirmed, there is nothing left to say honestly — no abort is
-    // sent for any of them.
-    const retire = /for \(const \[id, job\] of jobsInFlight\) \{[\s\S]*?\n      \}/.exec(source)?.[0] ?? '';
+    // The cleanup's retire loop is a closed set, and every term of it is the job's own: an
+    // open job the transport still says a courtesy would be truthful about. After a
+    // finalize was attempted, on a committed job, or on a job whose outcome is in doubt,
+    // there is nothing left to say honestly — no abort is sent for any of them.
+    const retire = /for \(const job of jobsInFlight\.values\(\)\) \{[\s\S]*?\n      \}/.exec(source)?.[0] ?? '';
     expect(retire).not.toBe('');
     expect(retire).toContain('job.uploadId !== null');
+    expect(retire).toContain('job.retirable');
     expect(retire).toContain('!job.finalizeAttempted');
     expect(retire).toContain('!job.committed');
-    expect(retire).toContain('!unresolvedInFlight.has(id)');
+    // The second retire loop — a new selection replacing the rows — is the same closed set.
+    const replaced = /for \(const job of jobs\.current\.values\(\)\) \{[\s\S]*?\n      \}/.exec(source)?.[0] ?? '';
+    expect(replaced).not.toBe('');
+    expect(replaced).toContain('job.retirable');
   });
 
   it('calls the disposal silently — no signal, no third argument, no screen behind it', () => {
@@ -259,24 +274,40 @@ describe('M2.3 — an upload batch belongs to the page that started it', () => {
     const calls = [...source.matchAll(/abortUpload\(([^)]*)\)/g)].map((match) => match[1] ?? '');
     expect(calls.length).toBeGreaterThan(0);
     for (const args of calls) expect(args).toBe('uuid, job.uploadId');
-    // The rows that mean "the outcome was not confirmed" are the closed set cleanup must
-    // not touch — three keys both dictionaries carry.
-    const unconfirmed = /const UNCONFIRMED_KEYS[\s\S]*?\]\);/.exec(source)?.[0] ?? '';
-    expect(unconfirmed).not.toBe('');
-    expect(unconfirmed).toContain('files.uploadRecoveryUnknown');
-    expect(unconfirmed).toContain('files.uploadNoReply');
-    expect(unconfirmed).toContain('files.uploadRedirected');
+    // And the screen holds no list of its own about which failures are "unconfirmed": the
+    // only voice cleanup listens to is the job's transport-written verdict, so a label, a
+    // dictionary entry or a row's own copy can never be what an abort decision rests on.
+    expect(source).not.toContain('UNCONFIRMED_KEYS');
+    expect(source).not.toContain('unresolved.current');
+    expect(source).not.toMatch(/\.retirable\s*=/);
   });
 
-  it('marks a row whose outcome is unconfirmed, and clears the mark only when asked again', () => {
+  it('never lifts a doubtful outcome on a click — only a read the transport has judged', () => {
     const source = browser();
-    // The failure handler is where the mark is set — from the closed set, never from the
-    // sentence a dictionary happens to print — and the row's own retry is the only thing
-    // that lifts it, because a retry *is* the bounded read-only check that re-decides.
-    expect(source).toContain('if (UNCONFIRMED_KEYS.has(key)) unresolved.current.add(row.id);');
+    // The retry starts the bounded read-only check that re-decides an outcome; the click
+    // itself decides nothing. It may not move the job's cleanup verdict, and it may not
+    // reach for the disposal path either.
     const retry = /const retryRow = [\s\S]*?\n  \};/.exec(source)?.[0] ?? '';
     expect(retry).not.toBe('');
-    expect(retry).toContain('unresolved.current.delete(row.id);');
+    expect(retry).toContain('void startBatch([{ ...row, error: null }]);');
+    expect(retry).not.toMatch(/retirable/);
+    expect(retry).not.toContain('abortUpload(');
+    // Both retire loops read the job's own verdict; nothing else on this screen does.
+    expect(source.match(/job\.retirable/g) ?? []).toHaveLength(2);
+  });
+
+  it('writes a job’s cleanup verdict through two named verbs, and no third way', () => {
+    const state = client('lib/upload-state.ts');
+    expect(state).toContain('export function holdFromCleanup');
+    expect(state).toContain('export function releaseForCleanup');
+    // The flag is *assigned* by those two verbs alone — never by a screen, never in place.
+    const assignments = state.match(/job\.retirable\s*=/g) ?? [];
+    expect(assignments).toHaveLength(2);
+    // The transport is the only caller, and it never assigns the field itself: it asks.
+    const api = client('lib/api.ts');
+    expect(api).not.toMatch(/\.retirable\s*=/);
+    expect(api).toContain('holdFromCleanup(job)');
+    expect(api).toContain('releaseForCleanup(job, view.state)');
   });
 });
 

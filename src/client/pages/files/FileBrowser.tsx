@@ -89,6 +89,14 @@ export function FileBrowser({
    * across a reload: a reload loses the batch and the server's own TTL reaps what no client
    * came back for. That is the honest trade, and it is why a row's retry reuses *this* job
    * object rather than matching a later pick by name or size.
+   *
+   * Each job also carries the one thing cleanup is allowed to ask it: `retirable`, whether
+   * a courtesy abort would still be the truth about this job. It is written by the
+   * transport alone — from a reply it could not attribute, or from a view it parsed and
+   * judged — and never by this screen: not a retry click, not a new run, not an exception,
+   * not a failed or cancelled probe, not a label the dictionary happens to print. A job
+   * whose outcome is in doubt therefore stays out of the cleanup loop for exactly as long
+   * as it is in doubt.
    */
   const jobs = useRef(new Map<number, ChunkUploadJob>());
   /**
@@ -100,8 +108,6 @@ export function FileBrowser({
    * page that replaced it.
    */
   const owned = useRef(0);
-  /** Row ids whose last failure left the outcome unconfirmed — never aborted as a courtesy. */
-  const unresolved = useRef(new Set<number>());
   /** The running batch's own cancel: leaving the page or the project stops every worker. */
   const batchAbort = useRef<AbortController | null>(null);
   /** The one backoff clock both workers read, so a rate limit is not met with two retries. */
@@ -114,17 +120,18 @@ export function FileBrowser({
   }, [dirty, onDirtyChange]);
 
   useEffect(() => {
-    // Captured at setup — both are mutated in place, never re-assigned, so this *is* the
-    // map and set the cleanup below will walk.
+    // Captured at setup — the map is mutated in place, never re-assigned, so this *is* the
+    // map the cleanup below will walk.
     const jobsInFlight = jobs.current;
-    const unresolvedInFlight = unresolved.current;
     // Changing project or closing the tab stops the batch at once — an in-flight chunk is
     // aborted rather than left to finish against a screen that is no longer showing it. What
     // is *not* sent on the way out matters just as much: an abort is a courtesy to the
-    // server's journal, so it goes out only for a job no finalize has been attempted on and
-    // whose outcome is still known — never for a committed job, never after a finalize was
-    // attempted (the commit may already have happened), and never for a job whose last
-    // failure left its outcome unconfirmed, because aborting that would be a guess about it.
+    // server's journal, so it goes out only while the job itself still says a courtesy would
+    // be the truth — `job.retirable`, the transport's own verdict, moved by a reply that
+    // could not be attributed or by a view that was parsed and judged. Never after a finalize
+    // was attempted (the commit may already have happened), never for a committed job, and
+    // never for a job whose outcome is in doubt however it got there — aborting that would
+    // replace "not confirmed" with a claim.
     return () => {
       // Synchronously first: from this instant no continuation of this page may touch the
       // UI, whatever it was mid-await on.
@@ -133,18 +140,12 @@ export function FileBrowser({
       batchAbort.current = null;
       abort?.abort();
       const retiring: Promise<void>[] = [];
-      for (const [id, job] of jobsInFlight) {
-        if (
-          job.uploadId !== null &&
-          !job.finalizeAttempted &&
-          !job.committed &&
-          !unresolvedInFlight.has(id)
-        ) {
+      for (const job of jobsInFlight.values()) {
+        if (job.uploadId !== null && job.retirable && !job.finalizeAttempted && !job.committed) {
           retiring.push(abortUpload(uuid, job.uploadId).catch(() => undefined));
         }
       }
       jobsInFlight.clear();
-      unresolvedInFlight.clear();
       // Bounded fan-out: one request per eligible job, each silent and each limited by its
       // own clock inside `abortUpload` — never by the already-aborted batch signal, and
       // never awaited by a page that is already gone.
@@ -345,23 +346,17 @@ export function FileBrowser({
 
     // The rows below replace the batch on screen, so that batch's jobs go with them: a
     // failed row's job is retained *only* while its "try again" button exists, and a new
-    // selection deletes every one of them. An open pre-finalize job whose outcome is known
-    // is retired on the way out — that is what abandoning a row means to the journal — while
-    // committed, finalize-attempted and unconfirmed-outcome jobs are left to themselves,
+    // selection deletes every one of them. An open pre-finalize job whose outcome is still
+    // known is retired on the way out — that is what abandoning a row means to the journal —
+    // while committed, finalize-attempted and outcome-in-doubt jobs are left to themselves,
     // because an abort at that point would be a guess about a commit.
     const retiring: Promise<void>[] = [];
-    for (const [id, job] of jobs.current) {
-      if (
-        job.uploadId !== null &&
-        !job.finalizeAttempted &&
-        !job.committed &&
-        !unresolved.current.has(id)
-      ) {
+    for (const job of jobs.current.values()) {
+      if (job.uploadId !== null && job.retirable && !job.finalizeAttempted && !job.committed) {
         retiring.push(abortUpload(uuid, job.uploadId).catch(() => undefined));
       }
     }
     jobs.current.clear();
-    unresolved.current.clear();
     void Promise.all(retiring);
 
     const target = dir;
@@ -441,6 +436,12 @@ export function FileBrowser({
             gate,
             onProgress: (progress) => patchRow(row.id, () => ({ progress }), mine),
           });
+          // Ownership and cancellation, re-checked **after** the awaited work: a run that
+          // finished once the page or its batch was gone owns none of what follows — not
+          // the count the epilogue reads, not the job map, and not the row a patch would
+          // have looked for. `patchRow` checks the same token, but it is the last line of
+          // this block, not the first.
+          if (mine !== owned.current || controller.signal.aborted) continue;
           count.succeeded += 1;
           // The only moment a row says Done, and the moment its `File` is no longer needed:
           // a done row is never offered a retry, so the job is released here rather than
@@ -454,12 +455,14 @@ export function FileBrowser({
         } catch (failure) {
           // The page is going away: the row it would have been written on is going with it.
           if (isAbortError(failure)) continue;
+          // And the same ownership test before the catch's **imperative** half: the
+          // cooldown is the batch's shared clock and the job map is the page's, so a
+          // continuation that has been displaced may move neither — whatever it failed
+          // with, and whoever is on screen now.
+          if (mine !== owned.current || controller.signal.aborted) continue;
           const wait = retryAfterOf(failure);
           if (wait !== null) cooldownUntil.current = Date.now() + wait * 1000;
           const key = errorKeyFor(failure);
-          // A failure that cannot confirm the outcome marks its row: cleanup will not send
-          // an abort for it, because there is nothing left to say honestly about this job.
-          if (UNCONFIRMED_KEYS.has(key)) unresolved.current.add(row.id);
           patchRow(
             row.id,
             (current) => ({
@@ -494,13 +497,15 @@ export function FileBrowser({
       if (count.succeeded > 0) refresh();
       setFlash(t('files.uploaded', { count: count.succeeded }));
     } finally {
-      // A page that has been replaced has already shown *its* rows the busy state go; this
-      // continuation resets the picker of the page that replaced it only if it is still the
-      // page on screen — the same test, applied to the flag rather than the message.
-      if (mine === owned.current) setUploading(false);
-      if (batchAbort.current === controller) {
+      // Only the run that is still *this* page's own run may end it: the same ownership
+      // test, applied to the busy flag as well as to the controller, so a stale epilogue
+      // can neither re-enable a picker a newer run has taken over nor null a controller it
+      // no longer owns. A page that has been replaced retired its own rows the moment it
+      // went.
+      if (mine === owned.current && batchAbort.current === controller) {
         batchAbort.current = null;
         batchGate.current = null;
+        setUploading(false);
       }
     }
   };
@@ -511,9 +516,12 @@ export function FileBrowser({
     // A name the server would refuse is refused here too: a second attempt at it would fail
     // the way the first did, for the same reason, and cost a create to learn it.
     if (job === undefined || row.error === 'error.invalidPath' || uploading) return;
-    // The operator asked again: this run gets the bounded read-only check that re-decides an
-    // unconfirmed outcome, so the row is no longer among the ones cleanup must not touch.
-    unresolved.current.delete(row.id);
+    // The click asks again; it decides nothing. The hold a doubtful outcome earned is the
+    // job's own and stays exactly where it is — the run this starts *is* the bounded
+    // read-only check that re-decides it, and only a validated answer the transport has
+    // judged moves the hold, never this click and never the absence of one. A retry whose
+    // read is delayed, refused, rate-limited, cancelled or still unknown therefore leaves
+    // the job as protected as it was, so a page left mid-probe still sends no abort for it.
     patchRow(row.id, (current) => ({
       progress: { ...current.progress, phase: 'queued' },
       error: null,
@@ -782,17 +790,15 @@ const PHASE_KEYS: Record<UploadProgress['phase'], TranslationKey> = {
 };
 
 /**
- * The failures whose *outcome* the transport itself refuses to confirm: a journal that says
- * it cannot prove itself, a reply that never came, an answer from the wrong address. A row
- * whose last failure is one of these keeps its job out of the cleanup retire loop — sending
- * an abort for a job whose outcome is unconfirmed would replace "not confirmed" with a
- * claim, which is the exact lie these keys exist to avoid.
+ * Where a doubtful outcome is *decided* is not here.
+ *
+ * It used to be a set of dictionary keys the screen matched its own error copy against —
+ * which made a label the deciding voice on whether a job could be aborted. The decision
+ * now lives with the only code that saw the replies: `lib/api.ts` holds `job.retirable`
+ * down when a journal says it cannot prove itself, or a failure arrives whose outcome
+ * cannot be attributed, and lifts it only when a validated view resolves it. The keys
+ * below still exist for what they were always for — naming a failure in words on the row.
  */
-const UNCONFIRMED_KEYS: ReadonlySet<TranslationKey> = new Set<TranslationKey>([
-  'files.uploadRecoveryUnknown',
-  'files.uploadNoReply',
-  'files.uploadRedirected',
-]);
 
 type NameMode = 'newFolder' | 'newFile' | 'rename';
 

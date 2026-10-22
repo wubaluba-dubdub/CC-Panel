@@ -27,10 +27,12 @@ import {
   abortError,
   abortableDelay,
   chunkLength,
+  holdFromCleanup,
   isAbortError,
   isRetryableUploadFailure,
   parseUploadCommit,
   parseUploadView,
+  releaseForCleanup,
   sentWithinChunk,
   sha256Hex,
   type ChunkUploadJob,
@@ -811,6 +813,14 @@ function sendUploadChunk(input: {
     let loaded = 0;
     let settled = false;
     let stopReason: Error | null = null;
+    /**
+     * The body has been handed over (`xhr.upload`'s `load`). From that moment no payload
+     * figure is progress any more — the bytes are on the wire — and a late event must not
+     * re-arm the payload inactivity clock the reply wait has already replaced.
+     */
+    let bodyHandedOver = false;
+    /** The body this request actually holds: the ceiling any payload figure is checked against. */
+    const bodyBytes = input.body.byteLength;
 
     const clearTimers = (): void => {
       if (idleTimer !== null) clearTimeout(idleTimer);
@@ -867,11 +877,23 @@ function sendUploadChunk(input: {
     /** The caller's own cancel: an abort, and never a failure the row reports. */
     const cancelled = (): void => stopWith(abortError());
 
+    /**
+     * One payload figure, believed only when it is one this body could have produced.
+     *
+     * `xhr.upload` will hand over anything a number can hold, so a figure is checked
+     * before it is trusted: finite, a whole number of bytes, strictly positive, no more
+     * than the body this request actually holds, and past what this body already
+     * reported. Anything else — an `Infinity`, a `NaN`, a negative, a duplicate, a
+     * rewind, a claim of more bytes than were sent — reports nothing **and resets
+     * nothing**: re-arming the inactivity clock on a figure that never moved a byte is
+     * how a stalled body stays alive for the whole budget, and `loaded` poisoned with
+     * `Infinity` would swallow every honest event behind it.
+     */
     function onProgress(event: ProgressEvent): void {
-      const next = typeof event.loaded === 'number' ? event.loaded : 0;
-      // Strictly increasing and positive: a repeated event neither reports bytes nor resets
-      // the inactivity clock, because neither claim was made twice.
-      if (!(next > 0) || next <= loaded) return;
+      if (settled || bodyHandedOver) return;
+      const next: unknown = event.loaded;
+      if (typeof next !== 'number' || !Number.isFinite(next) || !Number.isInteger(next)) return;
+      if (next <= 0 || next > bodyBytes || next <= loaded) return;
       loaded = next;
       armIdle();
       input.onSent(next);
@@ -879,6 +901,7 @@ function sendUploadChunk(input: {
 
     function bodySent(): void {
       // The body is on the wire. Payload inactivity is no longer the question; the reply is.
+      bodyHandedOver = true;
       if (idleTimer !== null) {
         clearTimeout(idleTimer);
         idleTimer = null;
@@ -1058,6 +1081,20 @@ export async function uploadFileInChunks(
   let state: UploadState = 'open';
   let proven: UploadCommit | null = null;
   let unknownSaid = false;
+  /**
+   * A **validated** status has said this job is `finalizing`, seen from inside `finalize`'s
+   * own error branch.
+   *
+   * From that moment the commit is the server's to finish and this run sends nothing but
+   * bounded status reads: no chunk, no create, and above all no second finalize — however
+   * retryable the failure underneath was, and however many attempts the ladder had left.
+   * Nothing resets it: not a retry, not a later answer, not a run that starts over.
+   *
+   * The entry path — {@link resolveFinalizing}, reached before *this* run has dispatched a
+   * finalize of its own — is deliberately outside it, which is why the flag is moved only
+   * in the one place below where a finalize has actually been asked and answered.
+   */
+  let finalizingLocked = false;
   /** The last failure a status read failed with, so an unresolved run never reports nothing. */
   let probeFailure: unknown = null;
   /**
@@ -1067,6 +1104,30 @@ export async function uploadFileInChunks(
    * closed on a terminal or committed answer.
    */
   const phase = (): UploadState => state;
+
+  /**
+   * The journal cannot prove this job's outcome, and this run now knows it.
+   *
+   * Two things move together, and neither is moved by anything else: the run stops
+   * sending mutations until a *read* resolves it, and the job is held out of every
+   * courtesy retirement the page makes on its way out. A retry, a new run, an exception,
+   * a failed probe or a click lifts neither.
+   */
+  const markUnproved = (): void => {
+    unknownSaid = true;
+    holdFromCleanup(job);
+  };
+
+  /**
+   * A failure this transport cannot attribute either way: a body whose bytes may have
+   * landed, a reply that never came, an answer from an address that was not asked. Until
+   * a validated read says what happened, holding the job out of cleanup is what keeps
+   * "not confirmed" from being turned into the claim an abort would be.
+   */
+  const unattributable = (failure: unknown): boolean =>
+    failure instanceof UploadAmbiguousError ||
+    failure instanceof UploadDeadlineError ||
+    failure instanceof UploadRedirectError;
 
   /**
    * Bounded read-only reconciliation: at most {@link MAX_STATUS_PROBES} reads, one attempt
@@ -1102,6 +1163,9 @@ export async function uploadFileInChunks(
           throw new UploadRateLimited(wait);
         }
         probeFailure = error;
+        // A status read that failed with an outcome nobody can attribute leaves the job
+        // exactly as unproved as a chunk that did: held out of every courtesy retirement.
+        if (unattributable(error)) holdFromCleanup(job);
         // A read that is refused terminally — an unknown job, a session that is gone — is the
         // answer, not an obstacle to probing again.
         if (!isRetryableUploadFailure(error)) throw error;
@@ -1111,7 +1175,7 @@ export async function uploadFileInChunks(
       // The server says it cannot prove the outcome. Believing it would be the guess this
       // whole path exists to avoid, so the probe is spent and the next one is asked.
       if (view.recovery !== undefined) {
-        unknownSaid = true;
+        markUnproved();
         continue;
       }
       return view;
@@ -1141,12 +1205,16 @@ export async function uploadFileInChunks(
    */
   const adopt = (view: UploadView): void => {
     if (view.recovery !== undefined) {
-      unknownSaid = true;
+      markUnproved();
       return;
     }
     // A resolved answer is what lifts the sticky mark: the read the flag demanded has
     // happened, and this run may act on what it said — this state, this prefix, this proof.
+    // It is the only thing that lifts the job out of the cleanup hold as well, and it lifts
+    // it only into a state a courtesy may retire: `open` again, never a committed,
+    // finalizing or terminal job, which are never aborted as a courtesy.
     unknownSaid = false;
+    releaseForCleanup(job, view.state);
     state = view.state;
     if (view.state === 'committed') {
       // The only proof this protocol has. `parseUploadCommit` refuses a missing validator or
@@ -1273,6 +1341,9 @@ export async function uploadFileInChunks(
         failure = error;
       }
       if (isAbortError(failure)) throw failure;
+      // A create whose reply cannot be attributed either way leaves the job unproved just
+      // as a chunk does — the hold is the transport's, not one screen's reading of a label.
+      if (unattributable(failure)) holdFromCleanup(job);
       const wait = waitOf(failure, attempt);
       if (wait === null || attempt >= MAX_ATTEMPTS) throw failure;
       publish('retrying', job.acknowledgedBytes);
@@ -1357,6 +1428,9 @@ export async function uploadFileInChunks(
         failure = new UploadAmbiguousError('chunk');
       }
       if (isAbortError(failure)) throw failure;
+      // A body or a reply this transport cannot attribute either way holds the job out of
+      // every courtesy retirement until a *validated* read resolves it.
+      if (unattributable(failure)) holdFromCleanup(job);
       if (unknownSaid) {
         // The journal has said an outcome cannot be proved. A **read** decides whether this
         // run may send anything again: `reconcile` throws (`recovery`) when no probe can
@@ -1431,6 +1505,9 @@ export async function uploadFileInChunks(
     if (uploadId === null) throw new UploadContractError('uploadId');
     let attempt = 1;
     for (;;) {
+      // Checked first, before admission and before anything is published: a run the
+      // journal has already told "that commit is mine to finish" only ever reads.
+      if (finalizingLocked) return await resolveFinalizing();
       await admit();
       throwIfCancelled();
       publish('finalizing', fileBytes);
@@ -1451,6 +1528,23 @@ export async function uploadFileInChunks(
       }
       if (!(failure instanceof Error)) throw new UploadContractError('commit');
       if (isAbortError(failure)) throw failure;
+      // A finalize whose outcome cannot be attributed either way holds the job out of
+      // every courtesy retirement, exactly as a chunk body that stopped does.
+      if (unattributable(failure)) holdFromCleanup(job);
+
+      // ── The server's own wait, taken the moment the error is seen ──────────────
+      //
+      // Before the status read, before any early return, and before any decision that
+      // could let a second worker dispatch: a `429` answered to *this* finalize has to
+      // hold the shared gate while this worker asks what happened, not after the asking
+      // — and not only if this worker survives to the bottom of the loop. A wait long
+      // enough to be a decision rather than a wait stops the run here: the gate has
+      // already moved for everyone else, and the figure is reported whole rather than
+      // waited out or truncated.
+      const namedWait = observeRateLimit(failure);
+      if (namedWait !== null && namedWait > MAX_AUTO_RETRY_AFTER_SECONDS) {
+        throw new UploadRateLimited(namedWait);
+      }
 
       // A lost reply is not a failed commit. The only proof this protocol has is a proven
       // commit, and status is what says whether it happened while nobody was looking. A
@@ -1463,6 +1557,19 @@ export async function uploadFileInChunks(
         if (state === 'aborted' || state === 'expired') {
           throw new UploadUnrecoverableError('terminal');
         }
+        if (state === 'finalizing') {
+          // ── The journal has just forbidden every further mutation ──────────────
+          // This answer is authoritative and it says the commit is the server's to
+          // finish. From here this run reads and nothing else — a second `finalize` at
+          // a job the server has already taken over is the guess this whole path exists
+          // to avoid, and the retry ladder does not get a vote.
+          finalizingLocked = true;
+          return await resolveFinalizing();
+        }
+        // `open` again — and only with the whole file durable behind it. A partial prefix
+        // is not permission to ask for a commit that cannot exist yet, so the run stops
+        // rather than firing a finalize it already knows would be refused.
+        if (view.received !== fileBytes) throw new UploadUnrecoverableError('inconsistent');
       }
 
       const wait = waitOf(failure, attempt);
@@ -1475,10 +1582,20 @@ export async function uploadFileInChunks(
   };
 
   /**
-   * Resolves a job the journal already calls `finalizing` — or proves it committed — with
-   * **reads only**. A second finalize is never fired blindly at a job in that state: the
-   * commit is the server's to finish, and the client's only honest move is to ask whether
-   * it did, bounded, and report what the journal says.
+   * Resolves a job the journal calls `finalizing` — or proves it committed — with
+   * **reads only**, and bounded by this one pass. A second finalize is never fired
+   * blindly at a job in that state: the commit is the server's to finish, and the
+   * client's only honest move is to ask whether it did, bounded, and report what the
+   * journal says.
+   *
+   * Two callers reach this, and the difference between them is {@link finalizingLocked}.
+   * The *entry* path arrives before this run has dispatched a finalize, so a journal that
+   * moves `finalizing` → `open` is describing an interrupted commit that never landed and
+   * the same idempotent finalize may go once more — with the complete prefix behind it,
+   * never at a partial one. Once the lock is set this run has **sent** a finalize and been
+   * told the job is the server's to finish: no later read turns that into permission to
+   * send another, and an `open` answer that disagrees with what it just said is stopped
+   * truthfully rather than acted on.
    */
   const resolveFinalizing = async (): Promise<UploadCommit> => {
     const view = await reconcile();
@@ -1488,7 +1605,15 @@ export async function uploadFileInChunks(
       if (phase() === 'aborted' || phase() === 'expired') {
         throw new UploadUnrecoverableError('terminal');
       }
-      if (phase() === 'open') return await finalize(); // the interrupted finalize never landed
+      if (phase() === 'open') {
+        // Two answers about a job this run has already asked to commit, disagreeing. It
+        // does not ask again: an unresolved outcome is reported as exactly that.
+        if (finalizingLocked) throw new UploadUnrecoverableError('inconsistent');
+        // The interrupted finalize left the job open *and* the whole file durable, so the
+        // commit it never got may go once more — the idempotent replay, not a new guess.
+        if (view.received !== fileBytes) throw new UploadUnrecoverableError('inconsistent');
+        return await finalize(); // the interrupted finalize never landed
+      }
     }
     // Still `finalizing` after every probe: the outcome cannot be proved from here, and
     // guessing it — either way — is what this whole path exists to avoid.

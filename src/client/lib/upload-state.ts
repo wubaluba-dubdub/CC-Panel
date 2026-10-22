@@ -605,6 +605,18 @@ export interface ChunkUploadJob {
   finalizeAttempted: boolean;
   /** A commit has been proven — the only state in which a row may say "done". */
   committed: boolean;
+  /**
+   * May a *courtesy* abort still be sent for this job when the page retires it?
+   *
+   * This is the transport's own verdict, and the only one cleanup is allowed to read:
+   * a UI label, an exception, a click, a new run or an aborted probe never moves it.
+   * `lib/api.ts` holds it down the moment a reply leaves the outcome unproved — the
+   * journal said it could not prove itself, or a failure arrived that cannot be
+   * attributed either way — and lifts it only when a **validated authoritative view**
+   * resolves the uncertainty *and* the state it names is one a courtesy may retire
+   * (`open`). A committed, finalizing or terminal job is never retired as a courtesy.
+   */
+  retirable: boolean;
 }
 
 /**
@@ -627,5 +639,31 @@ export function newChunkUploadJob(input: {
     acknowledgedBytes: 0,
     finalizeAttempted: false,
     committed: false,
+    retirable: true,
   };
+}
+
+/**
+ * The **narrow update contract** for {@link ChunkUploadJob.retirable}: two named verbs,
+ * and no third way to move the flag.
+ *
+ * The point is that the decision lives in one module. A screen that could flip the flag
+ * itself could flip it for the wrong reason — on a click, on an exception, on a label the
+ * dictionary happens to print — and the whole question this state exists for is whether
+ * the *transport* has proved anything. `lib/api.ts` is therefore the only caller, and it
+ * calls it only from the two places that have the evidence: a reply that cannot be
+ * attributed, and a view that was parsed and judged.
+ */
+export function holdFromCleanup(job: ChunkUploadJob): void {
+  job.retirable = false;
+}
+
+/**
+ * The outcome is proved again: a validated authoritative view resolved the uncertainty
+ * and named a state. `open` is the only state a courtesy abort may be sent for, so that
+ * is the only state this lifts protection for — a committed, finalizing or terminal job
+ * stays held, whatever the run does next.
+ */
+export function releaseForCleanup(job: ChunkUploadJob, state: UploadState): void {
+  job.retirable = state === 'open';
 }
