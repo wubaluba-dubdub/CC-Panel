@@ -254,16 +254,37 @@ counts only, because a header is the part of the file that is readable without t
 passphrase.
 
 That split still lets the import distinguish failures that happen **before** key derivation:
-**a corrupt file** (magic or header JSON does not parse) and **a file from the future**
-(`formatVersion` above ours). Those get named categories and no passphrase is asked.
+**a corrupt file** (magic or magic-less, or the header JSON does not parse) and **a file from
+the future** (`formatVersion` above ours). Those get named categories and no passphrase is
+asked, and they are `bad_format`/`corrupt` (or `bad_format_version` / `bad_schema_version`
+where the section names them).
 
-Once the KDF runs, `passphrase_or_header_authentication_failed` must be used as a single
-user-facing category: AES-256-GCM does not let a caller distinguish a wrong passphrase from a
-structurally valid but tampered envelope (edited header, truncated or flipped bytes, swapped
-trailer, truncated ciphertext) — all of them fail unwrap with the same tag check. After a
-successful unwrap, a later frame-authentication or content-integrity failure is therefore a
-separate `frame_or_content_integrity_failed` category, **not** evidence that the passphrase
-was wrong. None of these is surfaced as a generic "decryption failed".
+Once the KDF runs and a structurally valid header has passed its field validation, the
+wrapped-key **unwrap** is attempted. Only when that data-key unwrap authentication
+fails is `passphrase_or_header_authentication_failed` used. It is a combined category, used
+because AES-256-GCM does not let a caller distinguish a wrong passphrase from a structurally
+valid but tampered wrapped key or header (an edited header, a flipped byte, a truncated or
+replaced tag) — all of them fail the same tag check. A KDF resource or operational error is
+neither a wrong passphrase nor a GCM authentication failure, and it is not this category.
+
+Data frames and the trailer are **not** inputs to the header's GCM key unwrap: the unwrap
+authenticates only the 32 raw key bytes against AAD derived from the header itself. So a
+reordered or modified data frame, an invalid or swapped trailer, or a failed content
+integrity check is not an unwrap failure and must be checked by its respective later
+operation, reported as `frame_or_content_integrity_failed` or an appropriately specific
+corruption category, and never as evidence that the passphrase was wrong. A missing or
+truncated frame or trailer can be rejected as `bad_format`/`corrupt` during structural
+validation, either before the KDF/unwrap (for example a header that cannot be parsed) or
+after it, depending on where the truncation occurs and whether the file can still reach the
+unwrap stage.
+
+A valid-looking header whose wrapped key does not unwrap can be produced by a wrong
+passphrase, by an edited (but structurally valid) header, or by a tampered wrapped-key
+ciphertext or tag — and it can also happen if data-frame ciphertext has been flipped and the
+file is read with the wrapped-key AAD. Do not guess which occurred; do not promise a unique
+diagnosis from a failure tag; and do not claim all failure types are distinguishable or
+internally logged. Only actual observation supports a category, and passphrases, keys and
+payloads are never logged.
 
 ### 5.3 Frames, and why they are framed at all
 
@@ -358,7 +379,11 @@ wrote it** — which is the whole claim §5.5 makes when it prefers a bespoke co
 > 3. **Bounded large-manifest framing is not specified.** The trailer carries the full
 >    manifest in the last frame, but nothing says what happens when the manifest exceeds
 >    `header.frameBytes` (no splitting rule, no "reject" rule, no end-of-file semantics for a
->    trailer that crosses a frame boundary). The reader as written would mis-synchronize.
+>    trailer that crosses a frame boundary). This is a genuine conflict: an unbounded manifest
+>    encoded at a single frame-size bound could make a *compliant* reader mis-synchronize, but
+>    the proposed per-frame bound could equally cause rejection, and which happens is not
+>    specified. The conflict is recorded here and no large-manifest encoding or handling is
+>    finalized.
 >
 > The numeric values below — `frameBytes` of **1 MiB** (line 247), per-frame `plaintextLen`
 > capped at `header.frameBytes`, `headerLen` ≤ **4096**, entry count ≤ **100 000** — remain
@@ -403,8 +428,12 @@ is no frame count, no offset table and no index: the reader consumes frames unti
 ends, which is what makes truncation detectable at the trailer rather than reconcilable
 against a count an attacker also wrote.
 
-**Per-frame AAD**, US-ASCII, no separator escaping because none of the parts can contain a
-`:` — `installId` is hex, `createdAt` is ISO-8601, `seq` is decimal without padding:
+**Per-frame AAD**, US-ASCII template labels of the form
+`ccpx1:<sourceInstallId>:<createdAt>:data:<seq>`; note that an ISO-8601 `createdAt`
+**can** contain `:`, so the delimiter is not intrinsically safe and the exact field
+validation that guarantees a parseable label, and the exact byte derivation of the label
+from the header, need specification. Do not claim the delimiter is exploitable or finalize
+an encoding. Do not claim the label bytes are a documented, reviewed part of this contract.
 
 ```
 ccpx1:<sourceInstallId>:<createdAt>:data:<seq>        data frames,   seq = 0, 1, 2, …
@@ -425,6 +454,15 @@ trailer cannot be relabelled as a data frame.
 **AAD = the header bytes with `wrappedKey` set to the empty string** — the header
 authenticates itself, so the field being wrapped cannot be part of what it commits to.
 `kdf.salt` is 16 raw bytes base64url.
+
+Two different header representations are in play and must not be conflated: **fingerprinting
+the exact final on-wire header bytes** (what SHA-256 is computed over for `fingerprint`)
+and **deriving the wrapped-key AAD** using a header whose `wrappedKey` field has been
+emptied. The exact, reproducible transformation from one to the other — when the emptying
+happens, whether it is applied to the on-wire bytes or to the serialization used for the
+fingerprint, and what canonical form is used for both — remains **UNRESOLVED**. Exact field
+validation and byte derivation need specification; record that nothing here is an
+implementation-ready derivation.
 
 **What a reader must refuse before allocating anything**, since both length fields are
 attacker-controlled:
@@ -583,10 +621,17 @@ The pipeline is strictly ordered, and the order is the security property:
 2. parse the magic and header; check `formatVersion` and `schemaVersion`
    ([§9](#9-version-compatibility)); check the KDF parameters are within bounds
    ([§7.5](#75-the-kdf-parameters-are-attacker-controlled-too));
-3. derive, unwrap the data key — a failure here is *"passphrase_or_header_authentication_failed"*;
-   a structurally valid header whose AAD does not match, and a wrong passphrase, cannot be
-   distinguished at the GCM layer (see [§5.2](#52-the-header)). The unwrapped key is then only
-   used for frame decryption and manifest verification in later steps.
+3. derive the wrapping key, then unwrap the data key: **the key unwrap authentication
+   failure** gets the combined category *"passphrase_or_header_authentication_failed"* — a
+   wrong passphrase and a structurally valid header or wrapped key whose authentication tag
+   does not match cannot be distinguished at the GCM layer, so the category does not claim
+   which occurred (see [§5.2](#52-the-header)). Nothing else does: a KDF resource or
+   operational error, a header-parsing failure, and any post-unwrap decryption or
+   integrity failure keep their own categories and are not folded into it. The unwrapped key
+   is then only used for frame decryption and manifest verification in later steps. Independent
+   validation of the header and KDF parameters (steps 2 and [§7.5](#75-the-kdf-parameters-are-attacker-controlled-too))
+   is unchanged, and every step-up gate in [§10](#10-where-the-export-file-lives) and
+   [§11](#11-endpoints) still applies.
 4. decrypt every frame, verify every tag, verify the trailer exists and authenticates;
 5. verify the manifest: every path against [§7.1](#71-entry-paths), every budget against
    [§7.2](#72-decompression-limits), every entry's SHA-256 and length against its bytes;
@@ -723,13 +768,29 @@ performed by someone other than the operator is a total compromise.
 - **Round trip**: export a panel with two projects, credentials and settings; import into a
   panel with a *different* master key; every credential decrypts, every settings document is
   byte-identical, no ciphertext from the source appears anywhere in the target's database.
-- **Envelope**: propose tests for the classification in [§5.2](#52-the-header): a malformed
-  envelope producing the pre-unwrap `bad_format`/`corrupt` category; and, once KDF has run,
-  **any** GCM unwrap failure — wrong passphrase, edited header, truncated file, reordered
-  frame, flipped ciphertext byte, or swapped trailer — mapped to the combined
-  `passphrase_or_header_authentication_failed` category, i.e. not asserted as six user-visible
-  labels. The finer-grained failure type is logged as an internal audit category, never shown
-  to the operator. None of them surfaces as a generic "decryption failed".
+- **Envelope phase model**: use one test per phase and per category, and assert the phase
+   order first. Pre-unwrap structural validation (malformed envelope, non-parsable header,
+   oversized `headerLen`, truncated-before-trailer): expected `bad_format`/`corrupt` or the
+   version categories named in [§9](#9-version-compatibility); unwrap must not be reached.
+   Wrap phase: assert `passphrase_or_header_authentication_failed` for each of **wrong
+   password**; **structurally valid authenticated header tampering**; and **tampering of the
+   wrapped key** — a wrong key also fails at unwrap. Record the shared combined category and
+   assert the test does not claim to identify which cause occurred, and that none is surfaced
+   as a generic "decryption failed".
+   **Post-unwrap adversarial tests come only after an assertion that unwrap succeeded with a
+   correct key and an unchanged synthetic header**, where a structurally valid envelope
+   permits reaching that stage. Each gets its own phase and expected category: **data frame
+   reordered** and **DATA-frame ciphertext flipped** keep unwrap passing, then fail as
+   `frame_or_content_integrity_failed` (or a specific corruption category). **Missing or
+   truncated frame or trailer**: the absent/truncated trailer must not itself make an already
+   successful unwrap fail — unwrap completes first and the harness detects the absent trailer
+   separately, reported as `bad_format`/`corrupt` if the truncation lies in a structural
+   check, otherwise through the integrity category. **Swapped or invalid trailer**: trailer
+   tag/authentication failure falls under the integrity category, not the wrap phase. The
+   plan asserts unwrap succeeds before any post-unwrap adversarial frame/trailer test, never
+   the reverse, and never claims to identify the cause of an unwrap failure. The plan is a
+   test plan only — do not claim product tests exist. Internal audit categories may carry the
+   finer-grained failure type, never shown to the operator.
 - **Adversarial entries**: every row of [§7.1](#71-entry-paths), each asserting that
   *nothing was written*, not merely that an error was raised.
 - **Budgets**: a 200 MB entry declared as 1 KB; 200 001 entries; a 1000:1 ratio; a
