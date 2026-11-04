@@ -253,10 +253,17 @@ Nothing secret is in it. **It carries no base path** and no project names — `c
 counts only, because a header is the part of the file that is readable without the
 passphrase.
 
-That split is what lets the import distinguish **a wrong passphrase** (header parses, KDF
-runs, unwrap fails) from **a corrupt file** (magic or header JSON does not parse) from
-**a file from the future** (`formatVersion` above ours). One message each, and none of them
-"decryption failed".
+That split still lets the import distinguish failures that happen **before** key derivation:
+**a corrupt file** (magic or header JSON does not parse) and **a file from the future**
+(`formatVersion` above ours). Those get named categories and no passphrase is asked.
+
+Once the KDF runs, `passphrase_or_header_authentication_failed` must be used as a single
+user-facing category: AES-256-GCM does not let a caller distinguish a wrong passphrase from a
+structurally valid but tampered envelope (edited header, truncated or flipped bytes, swapped
+trailer, truncated ciphertext) — all of them fail unwrap with the same tag check. After a
+successful unwrap, a later frame-authentication or content-integrity failure is therefore a
+separate `frame_or_content_integrity_failed` category, **not** evidence that the passphrase
+was wrong. None of these is surfaced as a generic "decryption failed".
 
 ### 5.3 Frames, and why they are framed at all
 
@@ -335,6 +342,40 @@ that a reader built years from now can open a `v1` file **without consulting the
 wrote it** — which is the whole claim §5.5 makes when it prefers a bespoke container to
 `tar`. If the two ever disagree, this table is the specification and the code is the bug.
 
+> **DRAFT BLOCKER — not an implementation-ready interoperable contract.**
+> §5.7 specifies the framing, lengths, caps and AAD labels but is **not complete** for
+> envelope implementation:
+>
+> 1. **JSON serialization is not pinned.** Nothing here says how the header object is
+>    serialized to the UTF-8 bytes it commits to — key order, whitespace/indentation, whether
+>    non-ASCII is written literally or `\uXXXX`, or duplicate-key handling. The fingerprint
+>    and the wrapped-key AAD are computed over those raw bytes, so two logically-equivalent
+>    spellings produce different bytes, different fingerprints, and a wrapped key that will
+>    not unwrap.
+> 2. **AAD is stated but not fully specified.** The per-frame labels are given as templates
+>    using the header's own `sourceInstallId` and `createdAt`, but the exact serialization
+>    of the header (see item 1) is a prerequisite for a reader to reproduce them.
+> 3. **Bounded large-manifest framing is not specified.** The trailer carries the full
+>    manifest in the last frame, but nothing says what happens when the manifest exceeds
+>    `header.frameBytes` (no splitting rule, no "reject" rule, no end-of-file semantics for a
+>    trailer that crosses a frame boundary). The reader as written would mis-synchronize.
+>
+> The numeric values below — `frameBytes` of **1 MiB** (line 247), per-frame `plaintextLen`
+> capped at `header.frameBytes`, `headerLen` ≤ **4096**, entry count ≤ **100 000** — remain
+> listed here as historical design proposals, **not** as implemented or guaranteed limits.
+> Neither assuming a ~20 MiB maximum manifest nor trusting `header.frameBytes` before
+> independent validation is acceptable; `header.frameBytes` is attacker-controlled until
+> independently validated against the other caps in this section. A reader needs its own
+> hard limits before trusting an attacker-controlled `frameBytes` or doing expensive
+> allocations or KDF work.
+>
+> A serialization rule, an AAD canonicalization, trailer-framing behavior, and a bounded
+> reader must be specified and reviewed **before any envelope implementation**, and this
+> section must then be re-marked implementation-ready. Marking it done also requires
+> reconciling the allowed paths/entries, cryptographic authentication, bounded streaming
+> and memory, declared caps, EOF/trailer semantics, and deterministic independent test
+> vectors. Nothing above constitutes a protection that exists today.
+>
 All integers are **unsigned big-endian**, with no alignment or padding anywhere. Big-endian
 because it is the conventional byte order for a container format and `writeUInt16BE` /
 `readUInt32BE` name it explicitly at every call site, which a native-order helper does not.
@@ -511,8 +552,13 @@ because a manifest is attacker-controlled:
 
 ### 7.3 The body limit, and how the exception is scoped
 
-`BODY_LIMIT_BYTES` is 64 KiB panel-wide (`app.ts`) and the import route is the **one**
-exception. Two mechanisms, both encapsulated, because either alone leaks:
+`BODY_LIMIT_BYTES` is 64 KiB panel-wide (`app.ts`). The M2.4 import route is intended to be
+the **one** exception, but the import route has not been added yet: today the legitimate
+scoped M2.3 upload routes in `routes/files.ts` and `routes/uploads.ts` already use a
+`register()` child context plus a route-level `bodyLimit` override, so a plain "exactly one"
+count does not pass today. The M2.4 import guard, scoped inside its own child context with a
+route-level `bodyLimit` equal to `PANEL_IMPORT_MAX_BYTES` and a non-buffering content-type
+parser that aborts at `PANEL_IMPORT_MAX_BYTES`, is **not yet built**.
 
 1. The import route is registered inside its **own** `register()` child context, and the
    `application/octet-stream` content-type parser that streams the body to disk is added
@@ -522,9 +568,12 @@ exception. Two mechanisms, both encapsulated, because either alone leaks:
    and aborts at `PANEL_IMPORT_MAX_BYTES`, default **2 GiB**, configurable. The route also
    declares a route-level `bodyLimit` equal to that value so the two cannot disagree.
 
-A static scan asserts that exactly one route in `src/server` declares a `bodyLimit` override
-and exactly one file adds a content-type parser — the same mechanism as the client-IP and
-cookie-ownership scans.
+A static scan will assert (when the M2.4 route exists) that within the M2.4 import file there
+is exactly one route-level `bodyLimit` override and exactly one content-type parser addition,
+scoped to the import route's own child context — the same mechanism as the client-IP and
+cookie-ownership scans — while the existing M2.3 routes are correctly scoped and counted
+separately. Until the import route is introduced this scan is not yet written; no test, route,
+or scan is added by this commit.
 
 ### 7.4 Verify everything, then apply — never verify while applying
 
@@ -534,7 +583,10 @@ The pipeline is strictly ordered, and the order is the security property:
 2. parse the magic and header; check `formatVersion` and `schemaVersion`
    ([§9](#9-version-compatibility)); check the KDF parameters are within bounds
    ([§7.5](#75-the-kdf-parameters-are-attacker-controlled-too));
-3. derive, unwrap the data key — a failure here is *"wrong passphrase"* and nothing else;
+3. derive, unwrap the data key — a failure here is *"passphrase_or_header_authentication_failed"*;
+   a structurally valid header whose AAD does not match, and a wrong passphrase, cannot be
+   distinguished at the GCM layer (see [§5.2](#52-the-header)). The unwrapped key is then only
+   used for frame decryption and manifest verification in later steps.
 4. decrypt every frame, verify every tag, verify the trailer exists and authenticates;
 5. verify the manifest: every path against [§7.1](#71-entry-paths), every budget against
    [§7.2](#72-decompression-limits), every entry's SHA-256 and length against its bytes;
@@ -629,8 +681,10 @@ a format change does not have to touch the schema.
 - **Retention sweep**, run on boot and after every export: delete exports older than 7 days,
   then keep at most the 3 newest; delete anything under `incoming/` older than 6 hours; and
   delete `.import-*` and `.replaced-*` staging directories older than 7 days. The figures are
-  constants in one file. `/data/exports` counts toward the disk figure in
-  `GET /api/system/resources` on purpose: it is one of the two things that fills the volume.
+  constants in one file. `/data/exports` counts toward the disk figure reported by
+  `GET /api/metrics` (src/server/routes/metrics.ts; verified against the code — the precise
+  body shape it returns is not re-specified here). It is one of the two things that fills the
+  volume.
 - **Both creating and downloading an export are step-up gated.** An export contains every
   credential the panel holds, so it is a "reveal a secret" operation and the rule already in
   `routes/security.ts` applies: a stolen session cookie must not be able to walk off with
@@ -669,9 +723,13 @@ performed by someone other than the operator is a total compromise.
 - **Round trip**: export a panel with two projects, credentials and settings; import into a
   panel with a *different* master key; every credential decrypts, every settings document is
   byte-identical, no ciphertext from the source appears anywhere in the target's database.
-- **Envelope**: a wrong passphrase, a truncated file, a reordered frame, a flipped
-  ciphertext byte, an edited header, a swapped trailer — six distinct, distinguishable
-  outcomes, and none of them "decryption failed" except the wrong passphrase.
+- **Envelope**: propose tests for the classification in [§5.2](#52-the-header): a malformed
+  envelope producing the pre-unwrap `bad_format`/`corrupt` category; and, once KDF has run,
+  **any** GCM unwrap failure — wrong passphrase, edited header, truncated file, reordered
+  frame, flipped ciphertext byte, or swapped trailer — mapped to the combined
+  `passphrase_or_header_authentication_failed` category, i.e. not asserted as six user-visible
+  labels. The finer-grained failure type is logged as an internal audit category, never shown
+  to the operator. None of them surfaces as a generic "decryption failed".
 - **Adversarial entries**: every row of [§7.1](#71-entry-paths), each asserting that
   *nothing was written*, not merely that an error was raised.
 - **Budgets**: a 200 MB entry declared as 1 KB; 200 001 entries; a 1000:1 ratio; a
