@@ -558,7 +558,7 @@ Rejected, with the whole import refused rather than the entry skipped:
 
 | Rejected | The failure it prevents |
 | :--- | :--- |
-| absolute paths (`/etc/cron.d/x`, `C:\…`) | writing outside the volume entirely |
+| absolute paths (`/etc/cron.d/x`) and root-level Windows drive prefixes (`C:/x`, `C:x`, bare `C:`) | writing outside the volume entirely; the lexical helper rejects these drive-prefix forms regardless of whether they are followed by a separator, consistent with [`IMPORT.md`](./IMPORT.md) §3.1 |
 | any component equal to `..` or `.` | `../../data/panel.db` — replacing the database, the account, and the audit log in one entry |
 | a component that is empty, or the path not being NFC-normalised | two spellings of one path, so a later containment check passes on a name that resolves elsewhere |
 | backslashes anywhere | a `\` is a legal filename byte on Linux and a separator to a Windows reader; the two disagree about where the entry lands |
