@@ -280,8 +280,8 @@ unwrap stage.
 
 A valid-looking header whose wrapped key does not unwrap can be produced by a wrong
 passphrase, by an edited (but structurally valid) header, or by a tampered wrapped-key
-ciphertext or tag — and it can also happen if data-frame ciphertext has been flipped and the
-file is read with the wrapped-key AAD. Do not guess which occurred; do not promise a unique
+ciphertext or tag. A changed data frame alone is not an input to wrapped-key unwrap and is
+checked separately after unwrap. Do not guess which occurred; do not promise a unique
 diagnosis from a failure tag; and do not claim all failure types are distinguishable or
 internally logged. Only actual observation supports a category, and passphrases, keys and
 payloads are never logged.
