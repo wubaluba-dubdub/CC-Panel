@@ -1,4 +1,5 @@
 import type { Database } from 'better-sqlite3';
+import { CANONICAL_UUID } from '../../shared/project-identity.js';
 
 /**
  * EXPERIMENTAL ceiling for maxProjects. Matches the disconnected P9 foundation
@@ -32,7 +33,9 @@ export interface PortableProjectMetadata {
 export type ProjectMetadataCollectorErrorCode =
   | 'invalid_limit'
   | 'limit_exceeded'
-  | 'db_error';
+  | 'db_error'
+  | 'invalid_identity'
+  | 'duplicate_identity';
 
 export class ProjectMetadataCollectorError extends Error {
   readonly code: ProjectMetadataCollectorErrorCode;
@@ -99,16 +102,10 @@ export function collectPortableProjectMetadata(
 ): readonly PortableProjectMetadata[] {
   const limit = validateLimit(maxProjects);
 
-  // Zero is a valid limit: the caller explicitly asked for no records.
-  // Return an empty frozen array without querying the database. This also
-  // avoids a false limit_exceeded when rows exist but the caller opted out.
-  if (limit === 0) {
-    return Object.freeze([]);
-  }
-
-  // Request limit + 1 rows to detect one-over without silent truncation.
-  // The arithmetic is safe because limit ≤ 1000 and 1000 + 1 = 1001 is
-  // well within SQLite's parameter range.
+  // Always query with limit + 1 to detect one-over, even when limit is zero.
+  // A zero limit on a non-empty DB must throw limit_exceeded before returning
+  // anything; a zero limit on an empty DB returns an empty frozen array.
+  // Skipping the query for zero would silently hide existing records.
   const fetchCount = limit + 1;
 
   let rows: Array<{ uuid: string; slug: string; created_at: string }>;
@@ -119,7 +116,7 @@ export function collectPortableProjectMetadata(
       )
       .all(fetchCount) as Array<{ uuid: string; slug: string; created_at: string }>;
   } catch {
-    // Operational DB errors must not be mislabeled as limit errors.
+    // Operational DB errors must not be mislabeled as limit or identity errors.
     throw new ProjectMetadataCollectorError(
       'db_error',
       'database query failed during project metadata collection',
@@ -128,12 +125,34 @@ export function collectPortableProjectMetadata(
 
   // One-over detection: if we got more rows than the requested limit, the
   // dataset exceeds the caller's cap. Return a sanitized typed error rather
-  // than truncating silently.
+  // than truncating silently. This also handles zero-limit on non-empty DB.
   if (rows.length > limit) {
     throw new ProjectMetadataCollectorError(
       'limit_exceeded',
       `project count exceeds requested limit of ${limit}`,
     );
+  }
+
+  // Validate each returned project's UUID against the canonical rule and
+  // check for duplicate canonical UUIDs before returning any metadata.
+  // The real schema enforces UNIQUE on uuid, so duplicates here indicate
+  // test-only scenarios or future schema changes; the defensive check
+  // ensures we never silently return ambiguous identity data.
+  const seenUuids = new Set<string>();
+  for (const row of rows) {
+    if (!CANONICAL_UUID.test(row.uuid)) {
+      throw new ProjectMetadataCollectorError(
+        'invalid_identity',
+        'project metadata contains malformed identity',
+      );
+    }
+    if (seenUuids.has(row.uuid)) {
+      throw new ProjectMetadataCollectorError(
+        'duplicate_identity',
+        'project metadata contains duplicate canonical identity',
+      );
+    }
+    seenUuids.add(row.uuid);
   }
 
   // Map to immutable records. Object.freeze each record and the array itself

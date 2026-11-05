@@ -24,22 +24,63 @@ afterEach(() => {
 });
 
 /**
- * Creates a disposable in-memory SQLite database with the projects table
- * schema matching migration 012. No production DB is opened.
+ * Creates a disposable file-based SQLite database in a temporary directory
+ * with a synthetic schema reconstructed from migration 012. This is NOT the
+ * actual migration being executed; it is a faithfully scoped copy of the DDL
+ * relevant to the collector's projection. The real migration cannot be run
+ * here without the full migration harness and would require production
+ * dependencies. Only the columns selected by the collector are exercised;
+ * M2.8 import columns are included as markers to verify exclusion.
+ * No production DB is opened.
  */
 function freshTestDb(): Database.Database {
   dataDir = mkdtempSync(join(tmpdir(), 'panel-p10-collector-test-'));
   const dbPath = join(dataDir, 'test.db');
   const testDb = new Database(dbPath);
 
-  // Apply the actual projects table schema from migration 012.
-  // Only the columns relevant to portable metadata are selected by the
-  // collector; M2.8 import columns exist on the table but must never
-  // appear in the projection or output.
+  // Synthetic schema copied from migration 012. Labeled as reconstructed,
+  // not the actual migration execution. See report for rationale.
   testDb.exec(`
     CREATE TABLE projects (
       id                    INTEGER PRIMARY KEY AUTOINCREMENT,
       uuid                  TEXT    NOT NULL UNIQUE,
+      slug                  TEXT    NOT NULL,
+      slug_normalized       TEXT    NOT NULL GENERATED ALWAYS AS (LOWER(slug)) STORED,
+      isolated_settings     INTEGER NOT NULL DEFAULT 0,
+      created_at            TEXT    NOT NULL DEFAULT (datetime('now')),
+      updated_at            TEXT    NOT NULL DEFAULT (datetime('now')),
+      origin                TEXT,
+      origin_ref            TEXT,
+      origin_at             TEXT,
+      source_install_id     TEXT,
+      review_state          TEXT,
+      reviewed_at           TEXT,
+      artefacts_json        TEXT
+    );
+    CREATE UNIQUE INDEX idx_projects_slug_normalized ON projects (slug_normalized);
+  `);
+
+  db = testDb;
+  return testDb;
+}
+
+/**
+ * Creates a disposable file-based SQLite database with a reduced schema that
+ * omits the UNIQUE constraint on uuid, allowing insertion of duplicate UUIDs
+ * for defensive-check testing. This is explicitly test-only and does not
+ * reflect the real projects table constraints.
+ */
+function freshTestDbWithoutUniqueUuid(): Database.Database {
+  dataDir = mkdtempSync(join(tmpdir(), 'panel-p10-collector-dup-test-'));
+  const dbPath = join(dataDir, 'test-dup.db');
+  const testDb = new Database(dbPath);
+
+  // Test-only schema: uuid is NOT UNIQUE here so we can insert duplicates
+  // to exercise the defensive duplicate check in the collector.
+  testDb.exec(`
+    CREATE TABLE projects (
+      id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+      uuid                  TEXT    NOT NULL,
       slug                  TEXT    NOT NULL,
       slug_normalized       TEXT    NOT NULL GENERATED ALWAYS AS (LOWER(slug)) STORED,
       isolated_settings     INTEGER NOT NULL DEFAULT 0,
@@ -84,14 +125,48 @@ function insertSyntheticProject(
 
 describe('M2.4-P10 — project metadata collector', () => {
   describe('valid inputs and deterministic output', () => {
-    it('returns an empty immutable array when maxProjects is zero', () => {
+    it('returns an empty immutable array when maxProjects is zero and DB is empty', () => {
       const testDb = freshTestDb();
-      insertSyntheticProject(testDb, { uuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', slug: 'alpha' });
 
       const result = collectPortableProjectMetadata(testDb, 0);
 
       expect(result).toEqual([]);
       expect(Object.isFrozen(result)).toBe(true);
+    });
+
+    it('throws limit_exceeded when maxProjects is zero and DB is non-empty', () => {
+      const testDb = freshTestDb();
+      insertSyntheticProject(testDb, { uuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', slug: 'alpha' });
+
+      expect(() => collectPortableProjectMetadata(testDb, 0)).toThrow(ProjectMetadataCollectorError);
+      try {
+        collectPortableProjectMetadata(testDb, 0);
+        expect.fail('expected limit_exceeded to be thrown for zero limit on non-empty DB');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ProjectMetadataCollectorError);
+        expect((err as ProjectMetadataCollectorError).code).toBe('limit_exceeded');
+      }
+    });
+
+    it('returns a valid multi-project success with correct ordering and values', () => {
+      const testDb = freshTestDb();
+      insertSyntheticProject(testDb, { uuid: 'cccccccc-cccc-cccc-cccc-cccccccccccc', slug: 'charlie', createdAt: '2026-03-01T00:00:00Z' });
+      insertSyntheticProject(testDb, { uuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', slug: 'alpha', createdAt: '2026-01-01T00:00:00Z' });
+      insertSyntheticProject(testDb, { uuid: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', slug: 'bravo', createdAt: '2026-02-01T00:00:00Z' });
+
+      const result = collectPortableProjectMetadata(testDb, 10);
+
+      expect(result).toHaveLength(3);
+      expect(result.map((r) => r.uuid)).toEqual([
+        'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+        'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+        'cccccccc-cccc-cccc-cccc-cccccccccccc',
+      ]);
+      expect(result[0]!.slug).toBe('alpha');
+      expect(result[1]!.slug).toBe('bravo');
+      expect(result[2]!.slug).toBe('charlie');
+      expect(Object.isFrozen(result)).toBe(true);
+      expect(Object.isFrozen(result[0])).toBe(true);
     });
 
     it('returns projects ordered deterministically by uuid ascending', () => {
@@ -337,15 +412,161 @@ describe('M2.4-P10 — project metadata collector', () => {
     });
   });
 
+  describe('UUID identity validation', () => {
+    it('rejects malformed UUID (uppercase hex) with invalid_identity', () => {
+      const testDb = freshTestDbWithoutUniqueUuid();
+      // Insert a UUID with uppercase letters, which CANONICAL_UUID rejects
+      testDb
+        .prepare(
+          `INSERT INTO projects (uuid, slug, isolated_settings, created_at, updated_at,
+             origin, origin_ref, origin_at, source_install_id, review_state, reviewed_at, artefacts_json)
+           VALUES (?, ?, 0, ?, ?,
+             'FAKE_EXCLUDED_ORIGIN', 'FAKE_EXCLUDED_REF', 'FAKE_EXCLUDED_AT',
+             'FAKE_EXCLUDED_INSTALL', 'FAKE_EXCLUDED_STATE', 'FAKE_EXCLUDED_REVIEWED',
+             '{"fake":"excluded"}')`,
+        )
+        .run('AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA', 'upper-case-uuid', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+
+      expect(() => collectPortableProjectMetadata(testDb, 10)).toThrow(ProjectMetadataCollectorError);
+      try {
+        collectPortableProjectMetadata(testDb, 10);
+        expect.fail('expected invalid_identity to be thrown for uppercase UUID');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ProjectMetadataCollectorError);
+        expect((err as ProjectMetadataCollectorError).code).toBe('invalid_identity');
+        const msg = (err as Error).message;
+        expect(msg).not.toContain('AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA');
+        expect(msg).not.toContain('upper-case-uuid');
+      }
+    });
+
+    it('rejects malformed UUID (wrong format) with invalid_identity', () => {
+      const testDb = freshTestDbWithoutUniqueUuid();
+      testDb
+        .prepare(
+          `INSERT INTO projects (uuid, slug, isolated_settings, created_at, updated_at,
+             origin, origin_ref, origin_at, source_install_id, review_state, reviewed_at, artefacts_json)
+           VALUES (?, ?, 0, ?, ?,
+             'FAKE_EXCLUDED_ORIGIN', 'FAKE_EXCLUDED_REF', 'FAKE_EXCLUDED_AT',
+             'FAKE_EXCLUDED_INSTALL', 'FAKE_EXCLUDED_STATE', 'FAKE_EXCLUDED_REVIEWED',
+             '{"fake":"excluded"}')`,
+        )
+        .run('not-a-valid-uuid', 'bad-format-uuid', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+
+      expect(() => collectPortableProjectMetadata(testDb, 10)).toThrow(ProjectMetadataCollectorError);
+      try {
+        collectPortableProjectMetadata(testDb, 10);
+        expect.fail('expected invalid_identity to be thrown for malformed UUID');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ProjectMetadataCollectorError);
+        expect((err as ProjectMetadataCollectorError).code).toBe('invalid_identity');
+        const msg = (err as Error).message;
+        expect(msg).not.toContain('not-a-valid-uuid');
+        expect(msg).not.toContain('bad-format-uuid');
+      }
+    });
+  });
+
+  describe('duplicate identity defensive check', () => {
+    it('rejects duplicate canonical UUIDs with duplicate_identity using test-only schema', () => {
+      // This test uses freshTestDbWithoutUniqueUuid because the real schema's
+      // UNIQUE constraint on uuid makes exact duplicates impossible. The reduced
+      // schema is explicitly labeled as test-only in freshTestDbWithoutUniqueUuid.
+      const testDb = freshTestDbWithoutUniqueUuid();
+      const dupUuid = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
+      testDb
+        .prepare(
+          `INSERT INTO projects (uuid, slug, isolated_settings, created_at, updated_at,
+             origin, origin_ref, origin_at, source_install_id, review_state, reviewed_at, artefacts_json)
+           VALUES (?, ?, 0, ?, ?,
+             'FAKE_EXCLUDED_ORIGIN', 'FAKE_EXCLUDED_REF', 'FAKE_EXCLUDED_AT',
+             'FAKE_EXCLUDED_INSTALL', 'FAKE_EXCLUDED_STATE', 'FAKE_EXCLUDED_REVIEWED',
+             '{"fake":"excluded"}')`,
+        )
+        .run(dupUuid, 'first-slug', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      testDb
+        .prepare(
+          `INSERT INTO projects (uuid, slug, isolated_settings, created_at, updated_at,
+             origin, origin_ref, origin_at, source_install_id, review_state, reviewed_at, artefacts_json)
+           VALUES (?, ?, 0, ?, ?,
+             'FAKE_EXCLUDED_ORIGIN', 'FAKE_EXCLUDED_REF', 'FAKE_EXCLUDED_AT',
+             'FAKE_EXCLUDED_INSTALL', 'FAKE_EXCLUDED_STATE', 'FAKE_EXCLUDED_REVIEWED',
+             '{"fake":"excluded"}')`,
+        )
+        .run(dupUuid, 'second-slug', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');
+
+      expect(() => collectPortableProjectMetadata(testDb, 10)).toThrow(ProjectMetadataCollectorError);
+      try {
+        collectPortableProjectMetadata(testDb, 10);
+        expect.fail('expected duplicate_identity to be thrown for duplicate UUIDs');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ProjectMetadataCollectorError);
+        expect((err as ProjectMetadataCollectorError).code).toBe('duplicate_identity');
+        const msg = (err as Error).message;
+        expect(msg).not.toContain(dupUuid);
+        expect(msg).not.toContain('first-slug');
+        expect(msg).not.toContain('second-slug');
+      }
+    });
+  });
+
+  describe('zero-limit SQL failure produces db_error', () => {
+    it('throws db_error (not limit_exceeded) for operational failure at zero limit', () => {
+      const testDb = freshTestDb();
+      // Close the DB to simulate an operational failure during query
+      testDb.close();
+
+      expect(() => collectPortableProjectMetadata(testDb, 0)).toThrow(ProjectMetadataCollectorError);
+      try {
+        collectPortableProjectMetadata(testDb, 0);
+        expect.fail('expected db_error to be thrown for closed DB at zero limit');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ProjectMetadataCollectorError);
+        expect((err as ProjectMetadataCollectorError).code).toBe('db_error');
+        expect((err as ProjectMetadataCollectorError).code).not.toBe('limit_exceeded');
+        expect((err as ProjectMetadataCollectorError).code).not.toBe('invalid_limit');
+      }
+
+      // Prevent double-close in afterEach
+      db = null;
+    });
+  });
+
+  describe('one-over limit detection', () => {
+    it('throws limit_exceeded when dataset exceeds maxProjects by exactly one', () => {
+      const testDb = freshTestDb();
+      insertSyntheticProject(testDb, { uuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', slug: 'alpha' });
+      insertSyntheticProject(testDb, { uuid: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', slug: 'bravo' });
+      insertSyntheticProject(testDb, { uuid: 'cccccccc-cccc-cccc-cccc-cccccccccccc', slug: 'charlie' });
+
+      expect(() => collectPortableProjectMetadata(testDb, 2)).toThrow(ProjectMetadataCollectorError);
+      try {
+        collectPortableProjectMetadata(testDb, 2);
+        expect.fail('expected limit_exceeded for one-over');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ProjectMetadataCollectorError);
+        expect((err as ProjectMetadataCollectorError).code).toBe('limit_exceeded');
+      }
+    });
+
+    it('returns exact count when dataset size equals positive limit', () => {
+      const testDb = freshTestDb();
+      insertSyntheticProject(testDb, { uuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', slug: 'alpha' });
+      insertSyntheticProject(testDb, { uuid: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', slug: 'bravo' });
+
+      const result = collectPortableProjectMetadata(testDb, 2);
+      expect(result).toHaveLength(2);
+    });
+  });
+
   describe('error message sanitization', () => {
-    it('error messages do not contain UUIDs, slugs, or row values', () => {
+    it('error messages do not contain UUIDs, slugs, or row values for limit_exceeded', () => {
       const testDb = freshTestDb();
       insertSyntheticProject(testDb, { uuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', slug: 'secret-project-name' });
 
       try {
         collectPortableProjectMetadata(testDb, 0);
-        // If we asked for 0 and there's 1 row, that should throw limit_exceeded
-        // Actually, 0 with 1 row: fetchCount = 1, rows.length = 1 > limit 0 → throws
+        expect.fail('expected limit_exceeded to be thrown');
       } catch (err) {
         const msg = (err as Error).message;
         expect(msg).not.toContain('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
