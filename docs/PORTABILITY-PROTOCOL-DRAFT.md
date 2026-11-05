@@ -32,8 +32,8 @@ Items that cannot proceed safely are labeled **[BLOCKED]**.
 
 | Phase | Deliverable | Entry criteria | Status |
 | :--- | :--- | :--- | :--- |
-| 0 | Spec finalization: resolve §5.7 blocker items 1–3 | Human review of serialization, AAD, manifest framing | **BLOCKED** on human review |
-| 1 | Header codec only: serialize, parse, fingerprint, wrap-AAD, field validation | Phase 0 complete; §5.7 items 1–2 re-marked resolved | Not started |
+| 0 | Spec finalization: resolve §5.7 blocker items 1–3 | Human review of serialization, AAD, trailer framing, bounded reader; §5.7 re-marked implementation-ready only after ALL stated prerequisites fulfilled | **BLOCKED** on human review |
+| 1 | Header codec only: serialize, parse, fingerprint, wrap-AAD, field validation | Phase 0 complete; §5.7 items 1–3 AND all other stated prerequisites re-marked resolved in docs/PORTABILITY.md §5.7 | Not started |
 | 2 | Frame reader/writer, manifest accumulator, footer verification | Phase 1 tests pass | Not started |
 | 3 | KDF integration, AES-256-GCM wrap/unwrap, failure category separation | Phase 2 tests pass | Not started |
 | 4 | Export service, import staging extraction, verify-before-apply, retention sweep | Phase 3 tests pass | Not started |
@@ -162,11 +162,47 @@ distinguish them. Post-unwrap failures are **never** reported as auth failures.
 - P6 salt `BBBBBBBBBBBBBBBBBBBBBB` is **noncanonical** (re-encode yields
   `BBBBBBBBBBBBBBBBBBBBBA`). P7 Vector 2 used the corrected salt. P7 Vector 2
   wrappedKey ciphertext and tag components were also verified noncanonical by P12 A2
-  (non-zero pad bits). P7 Vector 2 is **not** a valid on-wire header example.
+  (non-zero pad bits). P7 Vector 2 is **not** a valid on-wire header example and
+  must not be cited as one.
 - P6's two empty-wrappedKey header examples are AAD-shaped objects, not complete
   authenticated on-wire headers. They must not be repeated as valid final headers.
 - P6 marked "independent crypto vector review" as DONE; P7 corrected this to UNRUN.
   P7 vectors demonstrate byte reproducibility only, not cryptographic interoperability.
+- Header string serialization remains incomplete: non-ASCII policy (§2.1 item 3) is
+  UNRESOLVED, and duplicate-key detection strategy (§2.1 item 6) is UNRESOLVED. No
+  closed schema or interoperable version is finalized here.
+
+---
+
+## 8. Reviewer checklist of unresolved choices, evidence and risks
+
+This draft corrects independently observed contradictions but does **not** constitute
+expert review, implementation readiness, or production safety approval. The following
+items remain unresolved and require qualified independent assessment before envelope
+implementation or sensitive-data use:
+
+| # | Unresolved choice | Evidence / risk | Required review |
+| :--- | :--- | :--- | :--- |
+| 1 | Canonical JSON serialization algorithm (§2.1) | P7 demonstrated cross-language reproducibility for ASCII-only closed schema; non-ASCII policy undecided; duplicate-key strategy undecided | Human review of §2.1; pin non-ASCII and duplicate-key decisions |
+| 2 | Wrap-AAD derivation (§2.3) | Proposed transformation is deterministic but unreviewed; §5.7 item 2 requires specification before implementation | Human review of §2.3; unit tests for AAD computation |
+| 3 | Per-frame AAD field set (§3.2) | Current AAD binds installId+createdAt+type+seq only; direct binding of fingerprint/formatVersion/plaintextLen undecided; delimiter safety (`:` in createdAt) unreviewed | Decide whether to extend AAD; specify byte encoding if extended |
+| 4 | Nonce construction uniqueness (§3.3) | Truncated HMAC does not guarantee distinct nonces; collision probability and per-key usage limits unspecified; counter restart assumptions unstated | Construction with explicit uniqueness guarantee and bounds analysis |
+| 5 | Per-entry manifest cap vs path length (§3.6) | 4,352-byte cap not demonstrated sufficient for all valid 4096-byte path serializations; field/encoding uncertainties unbounded | Demonstrate worst-case fit or revise cap; product decision on 100k long-path support |
+| 6 | Manifest framing encoding (§3.5) | NDJSON vs split JSON document undecided; FOOTER payload format unspecified | Pin encoding and FOOTER binary layout |
+| 7 | Naming/version strategy | Whether revised manifest/footer changes formatVersion, AAD literal, or magic/extension undecided | Decision before any user file exists |
+| 8 | Empty wrappedKey on-wire validity (§2.5) | Proposed: reject on-wire, permit only for AAD; unreviewed | Explicit spec statement and rejection test |
+| 9 | Overwrite recovery protocol (§5.2) | No durable journal; crash-phase divergence demonstrated (P7); same-fs rename assumption unverified; fsync unmeasured on Railway; concurrency control absent | Durable recovery design, crash restart tests, fsync verification |
+| 10 | Railway resource validation (§4.2) | Request-level caps provisional; concurrent OOM thresholds unmeasured; KDF operational behavior under memory pressure untested | Phase 6 deployment with RSS/OOM monitoring |
+
+**Review scope distinction:** Technical design review of serialization, framing and
+state machines (items 1–8) is required before envelope implementation. Independent
+expert security review of the complete cryptographic construction (items 1–4, 9–10)
+is required before handling real sensitive backups or production data. This checklist
+does not request operator approval of cryptography; it identifies what a qualified
+reviewer must assess.
+
+No claim is made that this draft resolves all design questions, that any proposal
+here is secure, or that passing synthetic tests constitutes expert review.
 
 ---
 
@@ -190,25 +226,51 @@ enforced before allocation. Sequence overflow (seq > 0xFFFFFFFF or increment wou
 overflow u32) is rejected. Writer refuses to create exports requiring more frames than
 u32 can represent.
 
-### 3.2 AAD construction [PROPOSAL]
+### 3.2 AAD construction [PROPOSAL + BLOCKED]
 
 Per frame (UTF-8 bytes):
 `"ccpx1:<sourceInstallId>:<createdAt>:<typeLabel>:<sequenceNum>"`
 
-where typeLabel ∈ {"data", "manifest", "footer"} matching frameType. This binds the
-exact header identity (installId + createdAt), frame type and sequence number into the
-authenticated data. Authentication binding requires that the data key unwrap
-authenticated against the exact header bytes (§2.3); without that, AAD strings alone
-cannot prevent cross-header frame substitution.
+where typeLabel ∈ {"data", "manifest", "footer"} matching frameType.
 
-### 3.3 Nonce lifecycle [PROPOSAL]
+**Binding distinction:** This AAD string includes installId, createdAt, type and
+sequence but does **not** directly include the full header fingerprint, format version
+or frame length. Authentication of those fields is indirect: the data key unwrap is
+authenticated against the exact header bytes via wrap-AAD (§2.3), so a substituted
+header produces a different data key and frame decryption fails. The AAD string
+itself provides direct binding only for the four named fields.
 
-Nonce = HMAC-SHA256(dataKey, label)[0..12]. Uniqueness guaranteed by construction:
-- Each export generates a fresh random 32-byte data key (§5.1 of PORTABILITY.md).
-  Different exports never share a data key, so nonce reuse across exports is impossible.
-- Within one export, seq is strictly monotonic and typeLabel differs between
-  DATA/MANIFEST/FOOTER at the same seq, so (key, nonce) pairs are unique.
-- Sequence overflow is rejected (§3.1).
+**[BLOCKED]** Whether to include additional fields (e.g., SHA-256(header bytes)
+fingerprint, formatVersion, plaintextLen) directly in the per-frame AAD with an
+explicit byte encoding is undecided. Including them would provide direct rather than
+indirect binding but changes the AAD literal and requires review of delimiter safety
+(createdAt may contain `:`), encoding determinism and test vectors. Until this choice
+is resolved, the current AAD string must not be claimed to authenticate fields absent
+from it. Format-version implications for AAD literals require separate review and
+tests before any implementation.
+
+### 3.3 Nonce lifecycle [BLOCKED]
+
+Nonce = HMAC-SHA256(dataKey, label)[0..12].
+
+**Truncated HMAC output does NOT mathematically guarantee distinct nonces for
+distinct messages.** HMAC-SHA256 truncated to 12 bytes produces a 96-bit value;
+different inputs can collide with probability ~2⁻⁹⁶ per pair, which is negligible
+for expected frame counts but is not zero. Random data keys make cross-export nonce
+equality astronomically unlikely but do not make it impossible.
+
+**[BLOCKED]** Nonce construction and key lifecycle require a construction that
+guarantees per-key nonce uniqueness subject to explicit counter/restart assumptions.
+This must include:
+- Collision probability analysis for the chosen truncation width at expected
+  frame counts per export.
+- Per-key usage limits (maximum frames per data key) where relevant.
+- Explicit handling of counter restart or process crash mid-export that could
+  reset sequence state under the same data key.
+
+No candidate construction is reviewed or claimed secure here. The current proposal
+is retained as an unreviewed candidate pending the above analysis. Do not claim
+absolute uniqueness or that random keys eliminate collision risk.
 
 ### 3.4 Reader state machine [PROPOSAL]
 
@@ -221,11 +283,11 @@ Resolves P12 A3 missing/contradictory transitions.
 | EXPECT_DATA | 0xFF FOOTER | FAIL: footer before manifest | FAILED |
 | EXPECT_DATA | other | FAIL: unknown frame type | FAILED |
 | EXPECT_MANIFEST | 0x01 MANIFEST | Decrypt, verify tag, accumulate | EXPECT_MANIFEST (seq++) |
-| EXPECT_MANIFEST | 0xFF FOOTER | Decrypt, verify tag, parse footer payload, verify manifest digest & totals | EXPECT_FOOTER |
+| EXPECT_MANIFEST | 0xFF FOOTER | Decrypt, verify tag, parse footer payload, verify manifest digest & totals; all must succeed before accepting EOF | EXPECT_EOF |
 | EXPECT_MANIFEST | 0x00 DATA | FAIL: data after manifest started | FAILED |
 | EXPECT_MANIFEST | other | FAIL: unknown frame type | FAILED |
-| EXPECT_FOOTER | any | FAIL: only one footer allowed | FAILED |
-| (implicit) | EOF | If state == DONE → success; else FAIL | DONE or FAILED |
+| EXPECT_EOF | EOF | Success only if authentication, structure, manifest and totals all succeeded | DONE |
+| EXPECT_EOF | any byte | FAIL: trailing data after verified footer | FAILED |
 | DONE | any byte | FAIL: trailing data after footer | FAILED |
 | FAILED | any | Terminal; no further processing | FAILED |
 
@@ -269,8 +331,22 @@ bounded by plaintextLen cap.
 short-path entries (~120 bytes each = 11.44 MiB) but only ~3,855 worst-case 4096-byte
 path entries (~4,352 bytes each). Both limits enforced independently; whichever is
 reached first wins. If 4096-byte paths must be supported at 100,000 count, the total
-cap must rise to ~415 MiB or the entry-count cap must fall to ~3,855. This is
-**[BLOCKED]** pending product decision.
+cap must rise to ~415 MiB or the entry-count cap must fall to ~3,855. Reducing entry
+count alone cannot make 100,000 long paths fit within 16 MiB.
+
+**Per-entry cap justification gap:** The currently suggested 4,352-byte per-entry cap
+has not been demonstrated to accommodate every valid combination of a 4,096-byte path
+plus all required metadata fields (`bytes`, `sha256`, `compressed`, `storedBytes`,
+`mode`) plus JSON structural overhead and any applicable escaping. A concrete
+permitted synthetic path/serialization that would exceed 4,352 bytes has not been
+constructed, nor has it been explicitly shown that no such case exists. Field encoding
+uncertainties (e.g., integer digit count for `bytes`/`storedBytes`, boolean spelling,
+escaping of special characters in paths) remain unbounded. Until every field and
+encoding is bounded and a worst-case serialization is demonstrated to fit, the
+4,352-byte cap is **[BLOCKED]**. Do not assert this bound supports all valid paths.
+
+This is **[BLOCKED]** pending product decision on both the per-entry cap and the
+total-cap vs entry-count tension.
 
 Memory honesty: bounded frame buffers alone do **not** prove O(1) overall memory.
 Duplicate/collision detection requires storing seen paths, which grows with entry
@@ -285,10 +361,24 @@ in-memory entry collections.
 
 ### 4.1 Cheap validation before expensive work [PROPOSAL]
 
-Every cap in §§2–3 is validated **before** any KDF invocation, attacker-sized
-allocation, decompression, or filesystem write. The validation order in §2.2 ensures
-that a malicious header claiming extreme parameters is rejected at step 12 without
-allocating.
+Each cap in §§2–3 is validated at the **earliest possible phase before the
+corresponding large allocation or expensive operation**, not uniformly before any
+KDF work. Header-level caps (headerLen, KDF parameter bounds, base64url format)
+are checked before KDF invocation (§2.2 steps 1–12). Manifest and frame content
+caps (per-entry size, total manifest bytes, path length, entry count) reside
+inside encrypted frames and necessarily **cannot** be checked before decrypting
+and unwrapping; they are checked immediately after decryption and before any
+filesystem write, accumulator growth, or downstream allocation triggered by
+those values.
+
+Fatal UTF-8 decoding failure and initial bounded reads (magic, headerLen,
+minimum file length) occur before any allocation. The statement "every cap
+before any KDF" is incorrect for encrypted-content caps and must not be asserted.
+
+Limits and concurrency controls remain **provisional, unmeasured and not OOM
+guarantees** (§4.2). Request-level bound validation prevents trivially malicious
+headers from causing immediate exhaustion but does not guarantee process-level
+memory safety under concurrent load or library overhead.
 
 ### 4.2 Request caps vs process memory [PROPOSAL]
 
@@ -377,9 +467,27 @@ durability, provider volume guarantees or safe manual deletion.
 Retention sweep (PORTABILITY.md §10): `.import-*` and `.replaced-*` directories
 older than 7 days are deleted. During the 7-day window, backup directories may
 contain credentials. Operator warned that interrupted overwrite may leave sensitive
-files in `.replaced-` directories until sweep runs. Safe cleanup without claiming
-complete recovery: retention sweep deletes aged directories; operator can manually
-inspect and delete earlier via CLI if needed.
+files in `.replaced-` directories until sweep runs.
+
+**What is NOT claimed:**
+- No sweep "already runs" in production or staging today. The retention policy is
+  documented but not deployed or tested end-to-end.
+- Sweep-based deletion is **not** safe automatic recovery. P7 Part B demonstrated
+  that after a crash between rename and DB commit, the backup directory retains
+  sensitive files and the DB/filesystem state diverges. Sweep removes orphaned
+  directories but does not reconcile DB state and can worsen divergence (§5.2).
+- Manual deletion of `.replaced-*` directories is **not** safe when recovery state
+  is unknown. An operator cannot distinguish a benign orphan from a crash-interrupted
+  overwrite without a durable journal, which does not exist.
+- Cross-filesystem `rename(2)` normally fails with `EXDEV`; copy+delete occurs only
+  if an application explicitly implements a fallback. It is not automatic. No
+  precondition check exists in the current codebase.
+- Railway fsync/volume guarantees are **not** asserted here. No evidence of actual
+  fsync behavior on Railway volumes has been collected.
+
+Overwrite and sensitive backup cleanup remain **[BLOCKED]** pending an actual durable
+recovery protocol and tests (§5.2). Retention sweep handles only the benign orphan
+case and provides no crash recovery guarantee.
 
 ---
 
