@@ -83,13 +83,18 @@ function validateLimit(maxProjects: unknown): number {
  *   open, configure, or own the database.
  * @param maxProjects - Trusted caller-supplied maximum count. Must be a finite
  *   non-negative safe integer ≤ {@link PROJECT_METADATA_EXPERIMENTAL_CEILING}.
- *   Zero is valid and returns an empty array.
+ *   Zero is valid: returns an empty frozen array only when the table is empty;
+ *   throws 'limit_exceeded' when the table contains any rows (zero-limit on a
+ *   non-empty DB is an exceedance, not a silent no-op).
  * @returns An immutable array of immutable {@link PortableProjectMetadata}
  *   records, ordered by uuid ascending.
  * @throws {ProjectMetadataCollectorError} with code 'invalid_limit' when
  *   maxProjects fails validation, 'limit_exceeded' when the database contains
  *   more rows than maxProjects (detected via one-over fetch, not silent
- *   truncation), or 'db_error' for operational database failures.
+ *   truncation; includes zero-limit on non-empty tables), 'invalid_identity'
+ *   when a returned row has a malformed canonical UUID, 'duplicate_identity'
+ *   when two rows share the same canonical UUID, or 'db_error' for
+ *   operational database failures.
  *
  * SECURITY: No credentials, tokens, hooks, paths, TOTP, sessions, account
  * rows, audit records, provenance blobs, workspace contents, or M2.8 import

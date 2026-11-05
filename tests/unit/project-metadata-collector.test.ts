@@ -564,14 +564,21 @@ describe('M2.4-P10 — project metadata collector', () => {
       const testDb = freshTestDb();
       insertSyntheticProject(testDb, { uuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', slug: 'secret-project-name' });
 
+      let caught: unknown;
       try {
         collectPortableProjectMetadata(testDb, 0);
-        expect.fail('expected limit_exceeded to be thrown');
       } catch (err) {
-        const msg = (err as Error).message;
-        expect(msg).not.toContain('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
-        expect(msg).not.toContain('secret-project-name');
+        caught = err;
       }
+      // This assertion necessarily fails if no exception was thrown above,
+      // ensuring the test cannot pass silently when the intended typed
+      // exception does not occur.
+      expect(caught).toBeInstanceOf(ProjectMetadataCollectorError);
+      const error = caught as ProjectMetadataCollectorError;
+      expect(error.code).toBe('limit_exceeded');
+      expect(error.name).toBe('ProjectMetadataCollectorError');
+      expect(error.message).not.toContain('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
+      expect(error.message).not.toContain('secret-project-name');
     });
   });
 });

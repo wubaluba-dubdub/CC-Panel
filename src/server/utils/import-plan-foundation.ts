@@ -73,6 +73,16 @@ export const IMPORT_PLAN_MAX_TOTAL_ENTRIES = IMPORT_ENTRY_METADATA_MAX_ENTRIES_C
 export const IMPORT_PLAN_MAX_PROJECTS_EXPERIMENTAL = 1_000;
 
 /**
+ * EXPERIMENTAL ceiling on the number of target UUIDs accepted in a single
+ * plan invocation. Aligned with but NOT implicitly conflated with the P10
+ * collector ceiling or the source-project cap. This is not a final product
+ * policy; it exists to bound O(targets) iteration and Set construction
+ * before any per-element work occurs. Rejects arrays exceeding this count
+ * BEFORE iterating elements or constructing the target Set.
+ */
+export const IMPORT_PLAN_MAX_TARGET_UUIDS_EXPERIMENTAL = 1_000;
+
+/**
  * One synthetic source project as supplied by the caller. The caller already
  * owns the array; this planner reads it but never mutates it.
  */
@@ -131,6 +141,7 @@ export type ImportPlanCheckCode =
   | 'invalid_project'
   | 'duplicate_source_uuid'
   | 'duplicate_target_uuid'
+  | 'target_uuids_exceeded'
   | 'metadata_check_failed';
 
 const IMPORT_PLAN_CHECK_MESSAGES: Readonly<Record<ImportPlanCheckCode, string>> = {
@@ -142,6 +153,8 @@ const IMPORT_PLAN_CHECK_MESSAGES: Readonly<Record<ImportPlanCheckCode, string>> 
     'import plan source projects contain a duplicate UUID',
   duplicate_target_uuid:
     'import plan target UUIDs contain a duplicate',
+  target_uuids_exceeded:
+    'import plan target UUID count exceeds experimental ceiling of 1000',
   metadata_check_failed:
     'import plan metadata check failed for a source project',
 };
@@ -239,9 +252,14 @@ export function buildImportPlanFoundation(
     throw new ImportPlanCheckError('invalid_limits');
   }
 
-  // Validate target UUIDs array and check for duplicates.
+  // Validate target UUIDs array length BEFORE iterating or constructing the
+  // Set. This bounds O(targets) work independently of source limits and is
+  // not conflated with the P10 collector ceiling.
   if (!Array.isArray(existingTargetUuids)) {
     throw new ImportPlanCheckError('duplicate_target_uuid');
+  }
+  if (existingTargetUuids.length > IMPORT_PLAN_MAX_TARGET_UUIDS_EXPERIMENTAL) {
+    throw new ImportPlanCheckError('target_uuids_exceeded');
   }
   const targetSet = new Set<string>();
   for (const raw of existingTargetUuids) {
