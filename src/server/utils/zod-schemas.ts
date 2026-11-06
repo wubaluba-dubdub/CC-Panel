@@ -97,6 +97,21 @@ export const localeBody = z.object({
 });
 
 /**
+ * The export-list query string.
+ *
+ * `limit` is capped here as well as in the service: an authenticated caller is
+ * still not allowed to ask for a million rows in one response. `cursor` is the
+ * opaque id the previous page's last row returned — a 22-character base64url
+ * string, length-only, because it is matched by one parameterised `id < ?`
+ * and an unknown value answers an empty window, not a 400 that tells a probe
+ * which shapes were accepted.
+ */
+export const exportQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+  cursor: z.string().min(1).max(64).optional(),
+});
+
+/**
  * The `POST /api/projects` body.
  *
  * Length and type only. The slug's *grammar* is `normalizeSlug`'s job and runs in the

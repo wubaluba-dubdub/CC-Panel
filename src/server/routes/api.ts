@@ -9,6 +9,7 @@ import type { ProjectStoreService } from '../services/project-store.service.js';
 import type { ProjectsRepository } from '../services/projects.service.js';
 import type { ResourceSampler } from '../services/resources.service.js';
 import type { UploadsService } from '../services/uploads.service.js';
+import { ExportsRepository } from '../services/exports.service.js';
 import type { Watchdog } from '../services/watchdog.service.js';
 import type { RequestBodyTimeouts } from '../utils/request-body-timeouts.js';
 import auditRoutes from './audit.js';
@@ -16,6 +17,7 @@ import authRoutes from './auth.js';
 import fileRoutes from './files.js';
 import metricsRoutes from './metrics.js';
 import notificationRoutes from './notifications.js';
+import exportRoutes from './exports.js';
 import projectRoutes from './projects.js';
 import securityRoutes from './security.js';
 import settingsRoutes from './settings.js';
@@ -60,6 +62,8 @@ export default async function apiRoutes(
     refusedConnections: WeakSet<object>;
     /** The per-request receive-timeout policy; the chunk route upgrades through it. */
     bodyPolicy: RequestBodyTimeouts;
+    /** The one read-only export list (M2.4); it owns the `exports` table's queries. */
+    exports: ExportsRepository;
   },
 ): Promise<void> {
   const { runtime, limiter } = opts;
@@ -125,6 +129,7 @@ export default async function apiRoutes(
   await app.register(auditRoutes, { runtime });
   await app.register(metricsRoutes, { metrics: opts.metrics, watchdog: opts.watchdog });
   await app.register(notificationRoutes, { runtime, notify: opts.notify });
+  await app.register(exportRoutes, { exports: opts.exports });
   await app.register(projectRoutes, {
     runtime,
     projects: opts.projects,

@@ -115,7 +115,7 @@ describe('the installed root is genuinely Zod 4', () => {
     expect(importers).toEqual(['src/server/env.ts', 'src/server/utils/zod-schemas.ts']);
   });
 
-  it('re-verifies the nine route consumers of the schema module', () => {
+  it('re-verifies the ten route consumers of the schema module', () => {
     const consumers = walk(join(ROOT, 'src'))
       .filter((f) => /from\s+['"][^'"]*zod-schemas\.js['"]/.test(readFileSync(f, 'utf8')))
       .map((f) => relative(ROOT, f))
@@ -123,6 +123,7 @@ describe('the installed root is genuinely Zod 4', () => {
     expect(consumers).toEqual([
       'src/server/routes/audit.ts',
       'src/server/routes/auth.ts',
+      'src/server/routes/exports.ts',
       'src/server/routes/files.ts',
       'src/server/routes/notifications.ts',
       'src/server/routes/projects.ts',

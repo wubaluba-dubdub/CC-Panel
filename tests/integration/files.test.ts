@@ -911,6 +911,10 @@ describe('the eight file routes', () => {
       '        ├── api/notifications/telegram (GET, HEAD)\n' +
       '        ├── api/notifications/test (POST)\n' +
       '        ├── api/notifications/queue/:id (GET, HEAD)\n' +
+      // ── The export list (M2.4 P17) ────────────────────────────────────────
+      // One read-only route over the `exports` table, pinned identically in
+      // `secret-leak.test.ts`.
+      '        ├── api/exports (GET, HEAD)\n' +
       '        └── api/projects (GET, HEAD, POST)\n' +
       '            └── /:uuid (GET, HEAD, PATCH, DELETE)\n' +
       '                ├── /file (GET, HEAD, PUT, DELETE)\n' +

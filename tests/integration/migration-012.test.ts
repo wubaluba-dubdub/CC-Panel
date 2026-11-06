@@ -506,6 +506,83 @@ describe('M2.2 — import columns are declared and unused', () => {
 });
 
 /**
+ * M2.4 P17 — migration 014 applies cleanly to a populated 013 database.
+ *
+ * The same shape as the 012 upgrade proof above: build the database at 013,
+ * populate representative rows in every table the fixture knows, apply 014,
+ * and verify the `exports` table exists with the exact schema — while no
+ * existing row changed and the audit chain still verifies. The migration adds
+ * one table and touches nothing else; that is the claim under test.
+ */
+describe('M2.4 P17 — migration 014 upgrade from 013', () => {
+  it('applies to a populated database without breaking the audit chain or any row', () => {
+    initCrypto(KEY);
+
+    db = runMigrationsThrough(13);
+    expect(maxVersion(db), 'fixture starts at schema version 13').toBe(13);
+    expect(
+      (db
+        .prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name='exports'")
+        .get() as { c: number }).c,
+      'exports table absent before 014',
+    ).toBe(0);
+
+    populateCoreRows(db);
+    const audit = new AuditService({ db, basePath: 'test-base' });
+    audit.write({ event: AuditEvent.LoginSuccess, outcome: 'success', meta: { user: 'admin' } });
+    audit.write({ event: AuditEvent.SessionCreated, outcome: 'success' });
+    const chainBefore = audit.verify();
+    expect(chainBefore.ok).toBe(true);
+
+    const countsBefore = tableCounts(db);
+    const rowsBefore = {
+      users: db.prepare('SELECT * FROM users').all(),
+      sessions: db.prepare('SELECT * FROM sessions').all(),
+      secrets: db.prepare('SELECT * FROM secrets').all(),
+      auditRows: db.prepare('SELECT * FROM audit_log').all(),
+      queue: db.prepare('SELECT * FROM notification_queue').all(),
+    };
+
+    // Apply 014 exactly the way the runner does.
+    const sql = readMigration(14);
+    db.transaction(() => {
+      db!.exec(sql);
+      db!.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(14, 'exports');
+    })();
+
+    // Registered, and the table is the documented five columns.
+    expect(maxVersion(db)).toBe(14);
+    const columns = db.prepare('PRAGMA table_xinfo(exports)').all() as { name: string }[];
+    expect(columns.map((c) => c.name)).toEqual([
+      'id',
+      'created_at',
+      'bytes',
+      'state',
+      'fingerprint',
+    ]);
+
+    // The list is empty on a database nothing has recorded an export on: the
+    // migration creates the table and seeds no row.
+    expect(
+      (db.prepare('SELECT COUNT(*) AS c FROM exports').get() as { c: number }).c,
+    ).toBe(0);
+
+    // Not one existing row changed, in any of the five fixture tables.
+    expect(tableCounts(db)).toEqual(countsBefore);
+    expect(db.prepare('SELECT * FROM users').all()).toEqual(rowsBefore.users);
+    expect(db.prepare('SELECT * FROM sessions').all()).toEqual(rowsBefore.sessions);
+    expect(db.prepare('SELECT * FROM secrets').all()).toEqual(rowsBefore.secrets);
+    expect(db.prepare('SELECT * FROM audit_log').all()).toEqual(rowsBefore.auditRows);
+    expect(db.prepare('SELECT * FROM notification_queue').all()).toEqual(rowsBefore.queue);
+
+    // And the chain still verifies over the same rows.
+    const chainAfter = audit.verify();
+    expect(chainAfter.ok).toBe(true);
+    expect(chainAfter.checked).toBe(chainBefore.checked);
+  });
+});
+
+/**
  * M2.2 — migration 012 is the only new file and versions are contiguous.
  */
 describe('M2.2 — migration file integrity', () => {
@@ -530,17 +607,18 @@ describe('M2.2 — migration file integrity', () => {
       '011_locale_and_clear_window.sql',
       '012_projects.sql',
       '013_uploads.sql',
+      '014_exports.sql',
     ]);
   });
 
   it('migration versions are contiguous with no duplicates', () => {
-    db = runMigrationsThrough(13);
+    db = runMigrationsThrough(14);
     const versions = db
       .prepare('SELECT version FROM schema_migrations ORDER BY version')
       .all()
       .map((r) => (r as { version: number }).version);
 
-    expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
   });
 });
 

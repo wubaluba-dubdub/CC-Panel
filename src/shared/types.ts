@@ -737,3 +737,37 @@ export interface FileSaveResponse {
   etag: string;
   bytes: number;
 }
+
+// ── Portable export list (M2.4) ─────────────────────────────────────────────
+
+/**
+ * One portable export, as the list answers it.
+ *
+ * Every field is a *recorded* value, not a file check: `bytes` null means the
+ * job has not produced a size yet, `fingerprint` null means there is none to
+ * commit, and `state` is a lifecycle word — in this increment always
+ * `recorded` — that says nothing about a file on disk. Nothing here is a
+ * passphrase, a key, a path, a credential, or a claim that an artifact
+ * exists, is verified, or is safe to download.
+ */
+export interface ExportEntryView {
+  /** Opaque 22-char base64url identity. Not a sequential id. */
+  id: string;
+  /** ISO-8601 with an explicit `Z`, the instant the export job was recorded. */
+  createdAt: string;
+  /** The byte size of the written export, or null until one exists. */
+  bytes: number | null;
+  /** The record's state. Never a file check. */
+  state: 'recorded';
+  /** The SHA-256 fingerprint of the header's on-wire bytes, or null. */
+  fingerprint: string | null;
+}
+
+/** `GET /api/exports` — one bounded page of the list, newest first. */
+export interface ExportListResponse {
+  entries: ExportEntryView[];
+  /** True when at least one row beyond this page exists. */
+  hasMore: boolean;
+  /** Pass back as `?cursor=`. Null when this was the last page. */
+  nextCursor: string | null;
+}

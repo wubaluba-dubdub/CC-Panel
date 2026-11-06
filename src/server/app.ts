@@ -46,6 +46,7 @@ import { ProjectStoreService } from './services/project-store.service.js';
 import { ProjectsRepository } from './services/projects.service.js';
 import { FilesService } from './services/files.service.js';
 import { UploadsService } from './services/uploads.service.js';
+import { ExportsRepository } from './services/exports.service.js';
 import { readTelegramCredentials } from './services/telegram-config.js';
 import { TelegramTransport, type NotificationTransport } from './services/telegram.transport.js';
 import { seedAdminUser } from './services/user.service.js';
@@ -727,6 +728,13 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
     },
   });
 
+  // The read-only export list (M2.4): one repository over the `exports` table
+  // that `routes/exports.ts` answers from. It shares the one `Database` like
+  // every other repository here, and creates nothing in app runtime — the
+  // table is seeded by the increment that records export jobs, and by the
+  // test fixtures only. It takes no clock because it has no write in it.
+  const exportsRepo = new ExportsRepository({ db: runtime.db });
+
   // Boot-time crash recovery, before the first request is served. Every surviving
   // `finalizing` row is reconciled exactly once: a link that landed is committed, a
   // destination that never appeared is reset to `open` so the client may finalize
@@ -969,6 +977,7 @@ export async function buildServer(config: ServerConfig): Promise<FastifyInstance
     files,
     uploads,
     uploadMaxBytes: env.PANEL_UPLOAD_MAX_BYTES,
+    exports: exportsRepo,
     // The one shared refused-connection set: the ordinary 408 delivered by
     // `bodyPolicy` marks into it, and the ancestor hook in `routes/api.ts`
     // hijacks anything later arriving on a marked connection — so a stalled

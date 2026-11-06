@@ -112,6 +112,12 @@ const EXPECTED_ROUTE_TREE =
   '        ├── api/notifications/telegram (GET, HEAD)\n' +
   '        ├── api/notifications/test (POST)\n' +
   '        ├── api/notifications/queue/:id (GET, HEAD)\n' +
+  // ── The export list (M2.4 P17) ─────────────────────────────────────────────
+  // One read-only route over the `exports` table. It sits between the
+  // notifications block and the projects block, the order `printRoutes` emits
+  // for the registration order in `routes/api.ts`. The same tree is pinned
+  // identically in `files.test.ts`.
+  '        ├── api/exports (GET, HEAD)\n' +
   '        ├── api/projects (GET, HEAD, POST)\n' +
   '        │   └── /:uuid (GET, HEAD, PATCH, DELETE)\n' +
   // ── The eight file routes (M2.3 P3) ────────────────────────────────────────
