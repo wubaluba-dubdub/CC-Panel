@@ -101,14 +101,15 @@ export const localeBody = z.object({
  *
  * `limit` is capped here as well as in the service: an authenticated caller is
  * still not allowed to ask for a million rows in one response. `cursor` is the
- * opaque id the previous page's last row returned — a 22-character base64url
- * string, length-only, because it is matched by one parameterised `id < ?`
- * and an unknown value answers an empty window, not a 400 that tells a probe
- * which shapes were accepted.
+ * opaque, versioned position marker the previous page's last row returned — a
+ * bounded base64url token, length-only on the wire. The service's reader caps
+ * the encoded form and each component, and refuses every malformed token with
+ * the same sanitized 400, which is what keeps it from being an oracle that
+ * told a probe which shapes were accepted.
  */
 export const exportQuery = z.object({
   limit: z.coerce.number().int().min(1).max(200).optional(),
-  cursor: z.string().min(1).max(64).optional(),
+  cursor: z.string().min(1).max(256).optional(),
 });
 
 /**

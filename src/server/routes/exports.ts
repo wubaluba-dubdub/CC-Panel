@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
-import { requireFullSession } from '../plugins/auth.js';
+import { HttpError, requireFullSession } from '../plugins/auth.js';
 import type { ExportsRepository } from '../services/exports.service.js';
+import { exportCursorIsValid } from '../services/exports.service.js';
 import { parseBody, exportQuery } from '../utils/zod-schemas.js';
 import type { ExportListResponse } from '../../shared/types.js';
 
@@ -28,15 +29,26 @@ import type { ExportListResponse } from '../../shared/types.js';
  * most like to read. Step-up gates a state change or a disclosure of a secret;
  * reading a list of recorded jobs is neither, and the §11 table says `full`.
  *
- * ── The page is bounded ────────────────────────────────────────────────────
+ * ── The page is bounded, and the cursor is a position ──────────────────────
  *
- * The limit is capped at 200 in the schema and the service, and the cursor is
- * the opaque id of the previous page's last row, so a page is `id < cursor`
- * over a stable `created_at DESC, id DESC` order. Duplicates of `created_at`
- * cannot reorder the page: the opaque id is unique, and the page one row
- * beyond the limit is what answers `hasMore` and produces the `nextCursor` —
- * no second count query that a later write would race. The response tells the
- * client whether more rows exist and exactly how to reach them.
+ * The limit is capped at 200 in the schema and the service. The cursor is the
+ * previous page's last sort position, `(created_at, id)`, packed into a
+ * versioned, base64url-encoded JSON token and read back by the service's
+ * keyset predicate — `(created_at < ts) OR (created_at = ts AND id < id)` —
+ * exactly the way `ORDER BY created_at DESC, id DESC` reads it. Paging on
+ * the id alone was a defect: the id is a 16-byte CSPRNG value, so its order
+ * carries no relation to the row's timestamp, and an id-only filter over a
+ * newest-first time order silently drops rows whose random id sorts above
+ * the cursor. A malformed token is a sanitized 400, the same answer as every
+ * other query refusal on the route; the token is a position marker, not an
+ * authentication token — the full-session gate above is unchanged.
+ *
+ * The page one row beyond the limit is what answers `hasMore` and produces
+ * the `nextCursor` — no second count query that a later write would race.
+ * The view is live, not a snapshot: a row inserted above the position may
+ * not appear in the next page, and deleting the boundary row cannot make the
+ * rows behind it unreachable, because the cursor carries the position, not
+ * the row's existence.
  *
  * ── No cache, nothing the client may hold ───────────────────────────────────
  *
@@ -54,6 +66,12 @@ export default async function exportRoutes(
     { preHandler: requireFullSession },
     async (req, reply): Promise<ExportListResponse> => {
       const q = parseBody(exportQuery, req.query);
+      // The token is a position marker the route judges before the service
+      // reads it: a malformed cursor takes the same sanitized 400 `parseBody`
+      // gives every other query refusal, and no raw value reaches a message.
+      if (q.cursor !== undefined && !exportCursorIsValid(q.cursor)) {
+        throw new HttpError(400, 'invalid cursor');
+      }
       const page = opts.exports.page({
         limit: q.limit,
         cursor: q.cursor,
