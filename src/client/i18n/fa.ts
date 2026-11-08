@@ -326,11 +326,12 @@ const fa: Dict = {
   'error.ioFailed': 'فضای ذخیره‌سازی این عمل را نپذیرفت. حجم ممکن است پر یا فقط‌خواندنی باشد.',
 
   // ── Export records — the metadata list (M2.4) ────────────────────────────
-  // The Persian half of the metadata list. Same contract as the English: these
-  // rows are bookkeeping about finished backup write attempts, never a backup.
+  // The Persian half of the metadata list. Same contract as the English: these rows
+  // are bookkeeping records in the panel’s list table, never a backup.
   'exports.title': 'رکوردهای خروجی (فقط فراداده)',
   'exports.unavailable': 'ساخت پشتیبان قابل انتقال، بارگیری و وارد کردن آن هنوز در دسترس نیست.',
-  'exports.explain': 'این سطرها فراداده‌ای هستند که سرور دربارهٔ تلاش‌های پایان‌یافتهٔ نوشتن پشتیبان ضبط کرده است. «ضبط‌شده» به معنای وجود پشتیبان تأییدشده نیست و بایت‌ها هنوز از این پنل قابل بارگیری یا بازیابی نیستند.',
+  'exports.explain':
+    'این سطرها فراداده‌ای هستند که به‌دلیل فهرست کردن خروجی‌ها در پنل ضبط شده‌اند. یک رکورد بایگانی است: به معنای وجود پروندهٔ پشتیبان نیست و پشتیبانی تأییدنشده هم نیست. ساخت پشتیبان قابل انتقال، بارگیری، وارد کردن و بازیابی آن هنوز در دسترس نیست.',
   'exports.scope': 'رکوردها برای کل این نصب نگه داشته می‌شوند — همهٔ پروژه‌ها، نه فقط این پروژه.',
   'exports.liveView': 'نمای زندهٔ فراداده — برای خواندن تازه‌ترین رکوردها از سرور، فهرست را نوسازی کنید.',
   'exports.empty': 'هنوز هیچ رکورد خروجی‌ای ضبط نشده است.',
@@ -345,7 +346,8 @@ const fa: Dict = {
   'exports.colFingerprint': 'اثر انگشت',
   'exports.stateRecorded': 'ضبط‌شده (فراداده)',
   'exports.sizeNotRecorded': 'ضبط نشده',
-  'exports.fingerprintSummary': 'هشِ بایت‌های سرصفحهٔ خروجی که در اینجا خلاصه شده است. مقدار کامل در جزئیات همان سطر است.',
+  'exports.fingerprintSummary':
+    'فرادادهٔ اثر انگشت ضبط‌شده، اگر موجود باشد. وجود آن به معنای تأیید پشتیبان یا موجود بودن پرونده نیست. مقدار کامل در جزئیات همان سطر است.',
   'exports.fingerprintFull': 'مقدار کامل فراداده',
   'exports.fingerprintNone': 'ثبت نشده',
   'exports.errorLoad': 'بارگیری رکوردهای خروجی ممکن نشد.',

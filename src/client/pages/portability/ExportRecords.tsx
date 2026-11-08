@@ -16,16 +16,16 @@ import { EXPORTS_TABLE, type ExportColumnKey } from '../../lib/table.js';
 import type { ExportEntryView } from '../../../shared/types.js';
 
 /**
- * The project screen's Portability tab: the export **records** — the metadata the server
- * recorded about finished backup write attempts — and nothing else.
+ * The project screen's Portability tab: the export **records** — the metadata records in
+ * the panel’s list table — and nothing else.
  *
  * This screen is a list and only a list. `docs/PORTABILITY.md` §5.7 still holds: portable
  * backup creation, download and import are not built, and no control on this screen pretends
  * otherwise. There is no create button, no download link, no import, no delete — and nothing
  * here calls anything but `GET /api/exports`. A row's `recorded` state is rendered as
- * "recorded (metadata)" so it can never be read as "a verified backup exists": the record is
- * bookkeeping about an attempt, not proof of bytes, and the copy above the table says so in
- * both languages, always, including on the empty and error states.
+ * "recorded (metadata)" so it can never be read as "a verified backup exists": a record is
+ * bookkeeping, not proof of a backup file, and the copy above the table says so in both
+ * languages, always, including on the empty and error states.
  *
  * ── Why the list lives in `lib/export-records.ts` ───────────────────────────
  *

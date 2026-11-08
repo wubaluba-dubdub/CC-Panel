@@ -341,13 +341,15 @@ export const en = {
   'error.ioFailed': 'The storage refused the operation. The volume may be full or read-only.',
 
   // ── Export records — the metadata list (M2.4) ────────────────────────────
-  // The screen lists what the server has *recorded* about finished backup write
-  // attempts. Nothing here is a backup: the bytes cannot be created, downloaded,
-  // imported or restored from this panel yet, and every string below has to keep
-  // saying so. "Recorded" is a bookkeeping fact, never a verification claim.
+  // The screen lists the metadata records the panel has in its list table. A record
+  // is bookkeeping, not a backup: no backup file exists because of it, no backup is
+  // verified through it, and portable backup creation, download, import and restore
+  // are not available yet. Every string below keeps saying so, and "recorded" is
+  // never a verification claim.
   'exports.title': 'Export records (metadata only)',
   'exports.unavailable': 'Portable backup creation, download and import are not available yet.',
-  'exports.explain': 'These rows are metadata the server recorded about finished backup write attempts. Recorded does not mean a verified backup exists, and the bytes cannot be downloaded or restored from this panel yet.',
+  'exports.explain':
+    'These rows are metadata records that exist because the panel has listed exports. A record is bookkeeping: it does not mean a backup file exists or was verified. Portable backup creation, download, import and restore are not available yet.',
   'exports.scope': 'Records are kept for this whole installation — every project, not just this one.',
   'exports.liveView': 'Live metadata view — refresh to re-read the newest records from the server.',
   'exports.empty': 'No export records are recorded yet.',
@@ -362,7 +364,8 @@ export const en = {
   'exports.colFingerprint': 'Fingerprint',
   'exports.stateRecorded': 'recorded (metadata)',
   'exports.sizeNotRecorded': 'not recorded',
-  'exports.fingerprintSummary': 'A hash of the export’s header bytes, summarised here. The whole value is in the row’s detail.',
+  'exports.fingerprintSummary':
+    'Stored fingerprint metadata, if present. Its presence does not prove a verified backup or a file that exists. The whole value is in the row’s detail.',
   'exports.fingerprintFull': 'Full metadata value',
   'exports.fingerprintNone': 'none recorded',
   'exports.errorLoad': 'Export records could not be loaded.',

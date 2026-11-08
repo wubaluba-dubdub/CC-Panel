@@ -124,6 +124,40 @@ describe('M2.4 — the screen says what it is, in both languages', () => {
     expect(SCREEN).toContain("t('exports.scope')");
     expect(SCREEN).toContain("t('exports.explain')");
   });
+
+  it('states the record nature of the list correctly, in both languages, and the fingerprint comment stays neutral', () => {
+    // The corrected contract: a record is bookkeeping and proves nothing about a
+    // backup file or verification; creation, download, import and restore are
+    // explicitly still unavailable in both languages.
+    const enExplain = en['exports.explain'];
+    expect(enExplain).toContain('records');
+    expect(enExplain).not.toContain('backup write attempts');
+    expect(enExplain).not.toContain('finished');
+    expect(enExplain).toContain('does not mean a backup file exists');
+    expect(enExplain).toContain('not available yet');
+    expect(enExplain).toContain('Portable backup creation, download, import and restore are not available yet');
+    expect(en['exports.unavailable']).toContain('Portable backup creation, download and import are not available yet');
+    expect(enExplain).not.toContain('hash of the export');
+    expect(fa['exports.explain'].trim()).not.toBe('');
+    expect(fa['exports.explain']).not.toBe(enExplain);
+    expect(fa['exports.explain']).not.toContain('تلاش‌های پایان‌یافته');
+
+    // The fingerprint note now names stored metadata and refuses to call it a hash
+    // of an export header: the schema does not establish how any value was created.
+    const enFp = en['exports.fingerprintSummary'];
+    expect(enFp).toContain('fingerprint');
+    expect(enFp).not.toContain('hash');
+    expect(enFp).not.toContain('header bytes');
+    expect(enFp).toContain('does not prove');
+    expect(enFp).not.toBe(en['exports.fingerprintFull']);
+    const faFp = fa['exports.fingerprintSummary'];
+    expect(faFp.trim()).not.toBe('');
+    expect(faFp).not.toBe(enFp);
+    expect(faFp).not.toContain('هشِ');
+    expect(faFp).not.toContain('سرصفحه');
+
+    expect(SCREEN).toContain("t('exports.fingerprintSummary')");
+  });
 });
 
 describe('M2.4 — the five states are distinct, and an error is not an empty list', () => {

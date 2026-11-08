@@ -249,10 +249,10 @@ export const FILES_TABLE = {
 } as const;
 
 /**
- * The project screen's Portability tab (M2.4): the export records, the metadata the server
- * recorded about finished backup write attempts. Read-only, and the rows are bookkeeping —
+ * The project screen's Portability tab (M2.4): the export records, the metadata the panel has
+ * listed about exports. Read-only, and the rows are bookkeeping —
  * `exports.stateRecorded` says "recorded (metadata)" so a row can never read as a verified or
- * downloadable backup. The id is the flex column because it is the row's unbounded text and it
+ * downloadable backup: a record is not a backup file, and nothing here creates or verifies one. The id is the flex column because it is the row's unbounded text and it
  * is the one value an operator compares character by character; the fingerprint column is its
  * summary, and the whole value is in the row's detail. Expandable for that detail.
  */

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateSync } from 'otplib';
+import { seedExportRecords } from './seed-exports.js';
 
 /**
  * Boots the **built** panel as a child process and gets one account into it.
@@ -43,10 +44,16 @@ export interface Panel {
   workspacePath(uuid: string, name: string): string;
   /** Writes a payload outside the repo and returns its absolute path, for `setInputFiles`. */
   payload(name: string, body: string): Promise<string>;
+  /** Absolute path of the workspace entry, resolved exactly as `ProjectStoreService` does. */
+  workspacePath(uuid: string, name: string): string;
   /** Every value that must never be printed, logged or matched against on-screen text. */
   secrets(): readonly string[];
   /** The child's last thirty stdout/stderr lines, redacted. */
   logs(): readonly string[];
+  /** Absolute path of the isolated database that the panel is reading from right now. */
+  dbPath(): string;
+  /** Seed synthetic export records into the isolated database. */
+  seedExports(): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -238,6 +245,12 @@ export async function startPanel(): Promise<Panel> {
   secrets.push(totpSecret, ...recoveryCodes.filter((one) => typeof one === 'string'));
   jar.clear(); // The browser signs in for itself; this session is done.
 
+  // Seed synthetic export records into the isolated database: opened by path, in this
+  // process, with no environment of its own — it sees only the temp path it is handed.
+  const seedExports: Panel['seedExports'] = async () => {
+    seedExportRecords(join(dataDir, 'panel.db'));
+  };
+
   return {
     baseUrl: `${origin}/${basePath}`,
     origin,
@@ -252,6 +265,8 @@ export async function startPanel(): Promise<Panel> {
     },
     secrets: () => secrets,
     logs: () => lines,
+    dbPath: () => join(dataDir, 'panel.db'),
+    seedExports,
     stop: async () => {
       await stopChild();
       await rm(root, { recursive: true, force: true });
