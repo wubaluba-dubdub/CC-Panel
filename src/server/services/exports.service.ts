@@ -54,18 +54,45 @@ import { getDb } from '../db.js';
  *
  * ── The cursor is an opaque, versioned position ────────────────────────────
  *
- * A cursor is `base64url` of one UTF-8 JSON object, `{"v":1,"ts":"…","id":"…"}`,
+ * A cursor is canonical, unpadded `base64url` of one UTF-8 JSON object, `{"v":1,"ts":"…","id":"…"}`,
  * where `v` is the encoding version, `ts` the stored `created_at` and `id` the
- * stored id of the row the position follows. The version is explicit, and the
- * component bounds are checked before any decode of a later version's shape
- * is trusted: the encoded form is capped, the decoded JSON is capped, and the
- * two components are capped on their own. Every rejection is the same
- * sanitized 400 — wrong version, wrong type, truncated or overlong value,
- * and unknown keys alike — so a malformed cursor is not an oracle that
- * accepted shapes were distinguished from rejected ones. A cursor is a
- * position marker, not an authentication token: the full-session gate the
- * route already applies is unchanged, and nothing in the cursor or in an
- * error message carries a secret, a passphrase, a path or a row value.
+ * stored id of the row the position follows. The version is explicit, and
+ * every bound is checked before any decode of a later version's shape is
+ * trusted: the token's length and alphabet, its canonical re-encoding, the
+ * decoded bytes' UTF-8 well-formedness and length, and each component on its
+ * own. Every bound is counted in UTF-8 *bytes*, so a multibyte value and a
+ * JSON-escaped one are measured the way they travel, never in JavaScript's
+ * code units.
+ *
+ * Strictness is not Node's. `Buffer.from(raw, 'base64url')` forgives a great
+ * deal: it skips characters outside the alphabet, accepts padding, drops the
+ * final quantum of an impossible length, and keeps the unused low bits of a
+ * partial group: `token + '!'` and `token + '='` decode to exactly the JSON
+ * `token` does. The reader therefore re-encodes what it decoded and compares,
+ * so only the one canonical spelling of a position is a cursor. Every
+ * rejection is the same sanitized 400 — non-canonical encoding, wrong version,
+ * wrong type, truncated or overlong value, and unknown keys alike — so a
+ * malformed cursor is not an oracle that told a probe which shapes were
+ * accepted or that any of them decoded. A cursor is a position marker, not an
+ * authentication token: the full-session gate the route already applies is
+ * unchanged, and nothing in the cursor or in an error message carries a
+ * secret, a passphrase, a path or a row value.
+ *
+ * The producer is bound by the same contract.
+ *
+ * `encodeCursor` applies the reader's bounds to what it is about to emit and
+ * then re-reads its own output, so a `nextCursor` that reaches a client is
+ * always a token this same decoder accepts: the producer can no longer emit a
+ * token the endpoint then refuses. That leaves one exceptional case: a stored
+ * boundary whose `(ts, id)` cannot be encoded inside the bounds at all.
+ * Migration 014 constrains neither the timestamp's length nor the id's, so such
+ * a row can exist; when one lands on a page boundary the response is a
+ * sanitized 500 (`CursorEncodingError`, mapped by the route), never a
+ * successful page that stops short of a row and never a cursor the endpoint
+ * would refuse. The stored value is neither logged nor dropped: only the page
+ * that could not be completed is refused. The durable fix is write-time
+ * validation of these columns, or a later migration bounding them, neither of
+ * which this increment adds.
  *
  * The limit is capped here as well as in the route: an authenticated caller
  * is still not allowed to ask for a million rows in one response. One row
@@ -135,21 +162,37 @@ const EXPORT_COLUMNS = 'id, created_at, bytes, state, fingerprint';
 const CURSOR_VERSION = 1;
 
 /**
- * The bounds, checked on the wire string before anything is decoded:
+ * The bounds, checked on the wire string before anything is decoded. All three
+ * are counted in UTF-8 *bytes*, because the token, the JSON and each component
+ * are all byte strings: counting JavaScript code units would let a multibyte
+ * value through a cap it does not fit, and counting JSON by its string length
+ * would ignore the escaping that makes `"` and `\` cost two bytes each.
  *
- * - `ENC`: a whole base64url token is at most this many characters. It holds
- *   the JSON of a `v1` payload, and the cap on the two components below is
- *   what makes this bound meaningful rather than a constant of one size.
- * - `JSON`: the decoded payload is at most this many bytes.
- * - `COMPONENT`: each of `ts` and `id` is at most this many characters.
+ * - `ENC`: a whole base64url token is at most this many bytes. The token is
+ *   ASCII by construction, so its byte length is its character length, but the
+ *   check runs on bytes so a non-ASCII rejection is decided by the same rule.
+ * - `JSON`: the encoded payload is at most this many bytes, *after* JSON
+ *   escaping, which is what the reader actually parses.
+ * - `COMPONENT`: each of `ts` and `id` is at most this many bytes as stored.
  *
- * `created_at` is a `Z`-suffixed ISO-8601 string; 128 covers any reasonable
- * spelling with room to spare. `id` is the 22-character base64url the panel
- * writes; 128 leaves the same headroom for a widened shape.
+ * `created_at` is a `Z`-suffixed ISO-8601 string; 128 bytes covers any
+ * reasonable spelling with room to spare. `id` is the 22-character base64url
+ * the panel writes; 128 leaves the same headroom for a widened shape. The
+ * intended pair (24 + 22 bytes) encodes to 69 bytes of JSON and a 92-character
+ * token, far inside every cap.
+ *
+ * Note what does *not* bound these: migration 014 constrains neither the
+ * length of `created_at` nor the length of `id`, so a stored value that cannot
+ * be encoded inside these caps is possible. That case is handled at the point
+ * of encoding, not assumed away.
  */
-const CURSOR_ENC_MAX = 256;
-const CURSOR_JSON_MAX = 512;
-const CURSOR_COMPONENT_MAX = 128;
+const CURSOR_ENC_MAX_BYTES = 256;
+const CURSOR_JSON_MAX_BYTES = 512;
+const CURSOR_COMPONENT_MAX_BYTES = 128;
+
+/** The wire alphabet, and only that: unpadded, ASCII, nonempty. `+`, `/`, `=`
+ * and anything outside ASCII are all refusals before a byte is decoded. */
+const BASE64URL_UNPADDED = /^[A-Za-z0-9_-]+$/;
 
 interface CursorPayload {
   v: number;
@@ -158,10 +201,11 @@ interface CursorPayload {
 }
 
 /**
- * Whether a raw cursor token is a well-formed `v1` position. A pure check that
- * never throws: the route's schema refinement hands its result to the standard
- * 400 path, so the closed `bad_request` code is spelled where `parseBody` spells
- * every other query refusal, not a second time here.
+ * Whether a raw cursor token is a canonical, well-formed `v1` position. A pure
+ * check that never throws: the route runs it before the service reads a token,
+ * and its `false` becomes the same sanitized 400 `parseBody` gives every other
+ * query refusal — so `bad_request` is spelled in the route, once, rather than
+ * here and there.
  */
 function isValidCursor(raw: string): boolean {
   try {
@@ -177,46 +221,124 @@ export function exportCursorIsValid(raw: string): boolean {
   return isValidCursor(raw);
 }
 
-function encodeCursor(payload: CursorPayload): string {
-  const json = JSON.stringify(payload);
-  // The component bounds make this unreachable; the check is the shape's
-  // own, so an over-long value is refused here, not discovered later.
-  if (json.length > CURSOR_JSON_MAX) throw new Error('cursor encoding exceeds bound');
-  return Buffer.from(json, 'utf8').toString('base64url');
+/**
+ * The one failure this module cannot answer with a page: a *stored* boundary
+ * value whose cursor does not fit the bounded contract.
+ *
+ * Raised by {@link encodeCursor} only, and only for a row that is already in
+ * the table — never for anything a caller sent. The route maps it to the
+ * standard sanitized 500. The message is a fixed string because the app's
+ * error handler logs the error object, and neither the stored value nor a
+ * cursor built from it may reach a log line. The request fails as a whole: no
+ * partial page, no `nextCursor` the endpoint would then refuse, and no row
+ * skipped on the way to a response that looked successful.
+ */
+export class CursorEncodingError extends Error {
+  constructor() {
+    super('export cursor out of bounds');
+    this.name = 'CursorEncodingError';
+  }
 }
 
+/**
+ * One rejection, one message. The reason never leaves this module: every
+ * caller turns all of them into the same sanitized 400, so the text is for the
+ * next reader of this file and never for a client — which is what keeps a
+ * probe from learning which check it failed.
+ */
+function malformed(): never {
+  throw new Error('malformed cursor');
+}
+
+/** Nonempty and inside the per-component byte cap. One rule, used by both
+ * halves, so the producer cannot emit a component the reader refuses. */
+function componentWithinBounds(value: string): boolean {
+  const bytes = Buffer.byteLength(value, 'utf8');
+  return bytes > 0 && bytes <= CURSOR_COMPONENT_MAX_BYTES;
+}
+
+/**
+ * The canonical token for a stored boundary, or {@link CursorEncodingError}.
+ *
+ * The reader's bounds are applied here as well — component, JSON and encoded,
+ * all in bytes — and then the result is handed straight back to
+ * {@link decodeCursor}. That last step states the mutual-consistency
+ * requirement as code: a `nextCursor` this function returns is a token this
+ * module's own reader accepts, so the producer can never emit something the
+ * endpoint would answer with a 400 of its own.
+ */
+function encodeCursor(payload: CursorPayload): string {
+  if (!componentWithinBounds(payload.ts) || !componentWithinBounds(payload.id)) {
+    throw new CursorEncodingError();
+  }
+  // The JSON bound is on the *escaped* bytes, because those are what the
+  // reader parses: `"` and `\` cost two bytes here and one in the stored row.
+  const json = JSON.stringify(payload);
+  if (Buffer.byteLength(json, 'utf8') > CURSOR_JSON_MAX_BYTES) throw new CursorEncodingError();
+  const token = Buffer.from(json, 'utf8').toString('base64url');
+  if (Buffer.byteLength(token, 'utf8') > CURSOR_ENC_MAX_BYTES) throw new CursorEncodingError();
+  try {
+    decodeCursor(token);
+  } catch {
+    // Producer and reader disagree, which would be a bug rather than a row:
+    // refuse the response instead of emitting a cursor this reader rejects.
+    throw new CursorEncodingError();
+  }
+  return token;
+}
+
+/**
+ * The `v1` position a canonical token carries, or an exception for anything
+ * else. Every rejection throws the same message (see {@link malformed}).
+ *
+ * The order is the point. Length on bytes, then alphabet and canonical
+ * re-encoding, then the decoded bytes' UTF-8 well-formedness and size, then
+ * JSON, then the shape: nothing inside is considered until the bytes in front
+ * of it are known to be the one canonical encoding of valid UTF-8 JSON. Node's
+ * decoder decides none of it — it skips characters outside the alphabet, keeps
+ * padding, drops the final quantum of an impossible length, keeps unused
+ * trailing bits, and would hand a lone `0xff` back as U+FFFD inside a string
+ * that `JSON.parse` then accepts without complaint.
+ */
 function decodeCursor(raw: string): CursorPayload {
-  // The byte cap is on the encoded form, checked before any decode: an
-  // over-long token is refused on its length, the same 400 as every other
-  // malformed cursor.
-  if (typeof raw !== 'string' || raw.length > CURSOR_ENC_MAX) {
-    throw new Error('malformed cursor');
-  }
+  if (typeof raw !== 'string') malformed();
+  // 1. Length, in bytes, before anything is decoded. The cap is on the token
+  //    as it travels, and a non-ASCII string is longer in bytes than in
+  //    characters, so counting `raw.length` would let one through.
+  const tokenBytes = Buffer.byteLength(raw, 'utf8');
+  if (tokenBytes === 0 || tokenBytes > CURSOR_ENC_MAX_BYTES) malformed();
+  // 2. The alphabet and the encoding's shape: unpadded base64url only. `=` is
+  //    padding, and a length of 1 mod 4 is not a possible base64 length at
+  //    all — Node would decode that too, by dropping the last character.
+  if (!BASE64URL_UNPADDED.test(raw)) malformed();
+  if (raw.length % 4 === 1) malformed();
   const buf = Buffer.from(raw, 'base64url');
+  // 3. Canonical: decode and re-encode must give the same string back. This is
+  //    the check that rejects a spelling differing only in the unused low bits
+  //    of the final group, which `Buffer.from` accepts without a word.
+  if (buf.toString('base64url') !== raw) malformed();
+  // 4. The payload's own byte cap, before it is parsed.
+  if (buf.length === 0 || buf.length > CURSOR_JSON_MAX_BYTES) malformed();
+  // 5. Valid UTF-8, proven by an exact round trip. `toString('utf8')` replaces
+  //    a bad byte with U+FFFD, and the string it returns is still parseable
+  //    JSON — so re-encoding and comparing is the only test that means
+  //    anything here; a length comparison would miss a byte swapped for one.
   const json = buf.toString('utf8');
-  if (json.length > CURSOR_JSON_MAX || json.length === 0) {
-    throw new Error('malformed cursor');
-  }
+  if (!Buffer.from(json, 'utf8').equals(buf)) malformed();
   let payload: unknown;
   try {
     payload = JSON.parse(json);
   } catch {
-    throw new Error('malformed cursor');
+    malformed();
   }
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
-    throw new Error('malformed cursor');
-  }
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) malformed();
   const obj = payload as Record<string, unknown>;
-  if (obj.v !== CURSOR_VERSION) throw new Error('malformed cursor');
-  if (typeof obj.ts !== 'string' || obj.ts.length === 0 || obj.ts.length > CURSOR_COMPONENT_MAX) {
-    throw new Error('malformed cursor');
-  }
-  if (typeof obj.id !== 'string' || obj.id.length === 0 || obj.id.length > CURSOR_COMPONENT_MAX) {
-    throw new Error('malformed cursor');
-  }
+  if (obj.v !== CURSOR_VERSION) malformed();
+  if (typeof obj.ts !== 'string' || !componentWithinBounds(obj.ts)) malformed();
+  if (typeof obj.id !== 'string' || !componentWithinBounds(obj.id)) malformed();
   // The shape is the whole contract: extra keys are a different version, not
   // a v1 cursor with trailing fields, so the reader refuses them.
-  if (Object.keys(obj).length !== 3) throw new Error('malformed cursor');
+  if (Object.keys(obj).length !== 3) malformed();
   return { v: obj.v, ts: obj.ts, id: obj.id };
 }
 
@@ -242,10 +364,21 @@ export class ExportsRepository {
    *
    * The projection is explicit — never `*` — and every cursor value is bound,
    * not spliced into the SQL. The route validates the cursor token before
-   * calling here (see {@link exportCursorIsValid}); a well-formed position
-   * whose row no longer exists answers an empty window with `hasMore: false`,
-   * the same shape as a list that has no rows: one shape for "nothing here",
-   * no oracle that a particular cursor was rejected.
+   * calling here (see {@link exportCursorIsValid}).
+   *
+   * The position is self-contained, so the row a cursor came from does not have
+   * to exist any more. Deleting that boundary row changes nothing about the
+   * rows behind it: the predicate still returns all of them, because it
+   * compares a position rather than joining to a row. A missing boundary row
+   * therefore does *not* mean an empty page — an empty page comes only from a
+   * position with nothing after it, which is the same answer a list with no
+   * rows gives, so "nothing here" has one shape and cannot be read as a
+   * statement about any particular row's existence.
+   *
+   * @throws {CursorEncodingError} when the page's last row cannot be encoded
+   * inside the cursor's bounds (see the module comment). It is thrown after
+   * the rows are read and before anything is returned, so the caller is
+   * refused a page rather than handed one that stops a row early.
    */
   page(opts: ExportPageQuery = {}): ExportPage {
     const limit = Math.min(200, Math.max(1, Math.trunc(opts.limit ?? 50)));
@@ -278,6 +411,12 @@ export class ExportsRepository {
     return {
       entries: page.map(toRecord),
       hasMore,
+      // A cursor is emitted only when there *is* a next page to point at — and
+      // `encodeCursor` may throw `CursorEncodingError` while building one,
+      // when the boundary row sits inside the table but outside the cursor's
+      // bounds. That throws away the whole response rather than returning a
+      // page whose `nextCursor` is null (which would claim completeness) or
+      // one whose `nextCursor` the endpoint would refuse on the next request.
       nextCursor:
         hasMore && page.length > 0
           ? encodeCursor({ v: CURSOR_VERSION, ts: page[page.length - 1]!.created_at, id: page[page.length - 1]!.id })

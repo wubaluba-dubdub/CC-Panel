@@ -28,12 +28,20 @@
  *   rows.
  * - **The cursor is an opaque, versioned position.** The next-page token is
  *   `base64url` of one JSON object — `{"v":1,"ts":"…","id":"…"}` — carrying
- *   the two stored sort values together. A well-formed token whose position
- *   no row has is the documented "empty window" answer (200, empty); a
- *   malformed token — wrong version, wrong type, truncated, overlong, or
- *   unknown keys — is a 400 the schema path gives every other query
- *   refusal, with no raw value echoed. The token is a position marker, not
- *   an authentication token: the full-session gate is unchanged.
+ *   the two stored sort values together, in canonical unpadded base64url
+ *   and inside byte-counted bounds the producer applies as well — a token the
+ *   reader would refuse is never emitted. A well-formed token whose position
+ *   no row has is the documented "empty window" answer (200, empty): the
+ *   position is self-contained, so a deleted boundary row still returns every
+ *   row behind it, and only a position with nothing after it is empty. A
+ *   malformed or non-canonical token — padding, a character outside the
+ *   alphabet, an impossible length, unused trailing bits, invalid UTF-8, bad
+ *   JSON, wrong version, wrong type, truncated, overlong, unknown keys — is a
+ *   400 the route gives every other query refusal, with no raw value echoed
+ *   and no distinction between the rules. A stored sort value that cannot be
+ *   encoded inside those bounds is the one server answer this file asserts: a
+ *   sanitized 500, with no page and no nextCursor. The token is a position
+ *   marker, not an authentication token: the full-session gate is unchanged.
  * - **The gate is the real full session.** Unauthenticated, `pre`, and
  *   `full` are all observed through the real login flow, and step-up is
  *   *not* the gate: §11 says `full`, and the route answers a full session
@@ -55,6 +63,7 @@ import {
   type AuthTestContext,
   type EnrolledAccount,
 } from '../helpers/auth-harness.js';
+import { createLogCapture, type LogCapture } from '../helpers/test-server.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const BASE = 'export-list-p17f-sentinel';
@@ -107,6 +116,33 @@ function aboveAllCursor(): string {
   return cursorToken('1999-01-01T00:00:00.000Z', '0000000000000000000000');
 }
 
+const B64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+/**
+ * A *non-canonical* spelling of `token`: different bytes on the wire, the same
+ * bytes after decoding.
+ *
+ * When a payload's length is not a multiple of three, the final base64url
+ * character carries low bits that are not part of the data at all — padding.
+ * Every spelling of those bits decodes identically, and Node's `Buffer` happily
+ * accepts them, so a reader that never re-encodes cannot tell the canonical
+ * token from one of these twins. Returns null when the token has no unused
+ * bits to vary (a payload whose length *is* a multiple of three).
+ */
+function nonCanonicalTwin(token: string): string | null {
+  const canonical = Buffer.from(token, 'base64url');
+  const last = token.slice(-1);
+  for (const ch of B64URL_ALPHABET) {
+    if (ch === last) continue;
+    const candidate = token.slice(0, -1) + ch;
+    const decoded = Buffer.from(candidate, 'base64url');
+    // Same decoded bytes, and the canonical spelling of those bytes is the
+    // original — which is precisely what makes `candidate` a forgery.
+    if (decoded.equals(canonical) && decoded.toString('base64url') === token) return candidate;
+  }
+  return null;
+}
+
 /**
  * Seed a page and more, with duplicate timestamps on purpose. The ids are
  * chosen so the table's `ORDER BY created_at DESC, id DESC` spells the
@@ -135,9 +171,17 @@ function seedPage(): string[] {
 
 let ctx: AuthTestContext;
 let account: EnrolledAccount;
+/**
+ * Everything the server logs, for the assertions that a failure path says
+ * nothing about a stored value. The cursor contract's exceptional case is a
+ * *server* error, and a server error is exactly where a row would otherwise
+ * reach a log line through the error handler.
+ */
+let log: LogCapture;
 
 async function boot(): Promise<void> {
-  ctx = await createAuthTestServer({ PANEL_BASE_PATH: BASE });
+  log = createLogCapture();
+  ctx = await createAuthTestServer({ PANEL_BASE_PATH: BASE }, { logTarget: log.target });
   account = await enrollAccount(ctx);
 }
 
@@ -355,6 +399,253 @@ describe('M2.4 P17 — GET /api/exports (P17f keyset-paging fix)', () => {
       expect(body.code, 'a malformed cursor is a 400 bad_request').toBe('bad_request');
       expect(res.body).not.toContain(token);
     }
+  });
+
+  it('rejects every non-canonical spelling Node would forgive, and still accepts the canonical one', async () => {
+    // The defect: `Buffer.from(raw, 'base64url')` ignores characters outside
+    // the alphabet, accepts padding, and drops an impossible final quantum —
+    // so `token + '!'` and `token + '='` decode to *exactly* the JSON the
+    // canonical token decodes to. Nothing in that spelling is a different
+    // position; it is a second way of writing the same one, and the contract
+    // says only canonical input is a cursor.
+    seedPage();
+    const first = await fullList('?limit=2', account.cookie);
+    expect(first.statusCode, first.body).toBe(200);
+    const token = (first.json() as { nextCursor: string | null }).nextCursor;
+    expect(typeof token, 'the producer emitted a cursor to mutate').toBe('string');
+
+    // Control: the untouched token is accepted and pages normally, so this
+    // file cannot pass by refusing every cursor it is handed.
+    const control = await fullList(`?limit=2&cursor=${encodeURIComponent(token!)}`, account.cookie);
+    expect(control.statusCode, control.body).toBe(200);
+    expect((control.json() as { entries: unknown[] }).entries, 'page two arrives').toHaveLength(2);
+
+    const variants: Array<[string, string]> = [
+      ['appended `!`, outside the alphabet', `${token}!`],
+      ['appended `=`, padding', `${token}=`],
+      ['appended `==`, padding', `${token}==`],
+      ['appended `x`, an impossible length (len % 4 === 1)', `${token}x`],
+      ['appended `#`, outside the alphabet', `${token}#`],
+      ['appended `+`, standard-base64 only', `${token}+`],
+      ['appended `/`, standard-base64 only', `${token}/`],
+      ['appended non-ASCII `é`', `${token}é`],
+      ['interior space, which Node skips', `${token!.slice(0, 8)} ${token!.slice(8)}`],
+    ];
+
+    const bodies = new Set<string>();
+    for (const [why, mutated] of variants) {
+      const res = await fullList(`?cursor=${encodeURIComponent(mutated)}`, account.cookie);
+      expect(res.statusCode, `${why} is a 400`).toBe(400);
+      const body = res.json() as { error: string; code: string };
+      expect(body.code, `${why} is the standard bad_request`).toBe('bad_request');
+      // Sanitized: neither the mutated spelling nor the canonical token it
+      // decodes to is echoed back.
+      expect(res.body, `${why} echoes nothing`).not.toContain(mutated);
+      expect(res.body, `${why} does not echo the canonical token`).not.toContain(token!);
+      bodies.add(res.body);
+    }
+    // One shape for every refusal, so a probe cannot tell which spelling was
+    // rejected or that any of them decoded at all.
+    expect(bodies.size, 'every refusal is byte-identical').toBe(1);
+  });
+
+  it('rejects a non-canonical trailing-bit spelling of a payload that is otherwise valid', async () => {
+    // Not a junk payload: a canonical token of a *valid* v1 position whose JSON
+    // is not a multiple of three bytes, so the last base64url character carries
+    // four bits that belong to no data. `nonCanonicalTwin` flips exactly those
+    // bits — same decoded bytes, same JSON, same position, different wire form.
+    const token = cursorToken(STAMP_A, 'a'.repeat(23));
+    expect(token.length % 4, 'the payload leaves unused bits in the last character').toBe(2);
+    const twin = nonCanonicalTwin(token);
+    expect(twin, 'a trailing-bit twin exists for this payload').not.toBeNull();
+    expect(
+      Buffer.from(twin!, 'base64url').equals(Buffer.from(token, 'base64url')),
+      'the twin decodes to the canonical bytes',
+    ).toBe(true);
+    expect(twin, 'the twin is a different string on the wire').not.toBe(token);
+
+    const res = await fullList(`?cursor=${encodeURIComponent(twin!)}`, account.cookie);
+    expect(res.statusCode, res.body).toBe(400);
+    expect((res.json() as { code: string }).code).toBe('bad_request');
+    expect(res.body).not.toContain(twin!);
+
+    // …and the canonical spelling of those same bytes is still a cursor.
+    const canonical = await fullList(`?cursor=${encodeURIComponent(token)}`, account.cookie);
+    expect(canonical.statusCode, canonical.body).toBe(200);
+    expect((canonical.json() as { entries: unknown[] }).entries).toEqual([]);
+  });
+
+  it('rejects bytes that are not valid UTF-8 instead of reading the replacement character', async () => {
+    // `Buffer.toString('utf8')` turns the lone `0xff` into U+FFFD, and the
+    // result is valid JSON whose `ts` and `id` are in bounds — so a reader that
+    // stops at `JSON.parse` accepts a cursor that was never valid UTF-8. The
+    // assertions below are what make this case non-vacuous.
+    const raw = Buffer.concat([
+      Buffer.from('{"v":1,"ts":"', 'utf8'),
+      Buffer.from([0xff]),
+      Buffer.from('","id":"x"}', 'utf8'),
+    ]);
+    expect(() => JSON.parse(raw.toString('utf8'))).not.toThrow();
+    expect(JSON.parse(raw.toString('utf8'))).toMatchObject({ v: 1, id: 'x' });
+
+    const token = raw.toString('base64url');
+    const res = await fullList(`?cursor=${encodeURIComponent(token)}`, account.cookie);
+    expect(res.statusCode, res.body).toBe(400);
+    expect((res.json() as { code: string }).code).toBe('bad_request');
+    expect(res.body).not.toContain(token);
+  });
+
+  it('refuses an empty, an impossible-length and an overlong cursor with the same sanitized 400', async () => {
+    seedPage();
+    const refusals: Array<[string, string]> = [
+      ['empty', ''],
+      ['an impossible length: 5 characters', 'AAAAA'],
+      ['an impossible length: 1 character', 'A'],
+      ['one byte past the encoded bound', 'a'.repeat(257)],
+      ['far past the encoded bound', 'a'.repeat(4096)],
+    ];
+    for (const [why, raw] of refusals) {
+      const res = await fullList(`?cursor=${encodeURIComponent(raw)}`, account.cookie);
+      expect(res.statusCode, `${why} is a 400`).toBe(400);
+      expect((res.json() as { code: string }).code, `${why} is bad_request`).toBe('bad_request');
+      if (raw.length > 0) expect(res.body, `${why} echoes nothing`).not.toContain(raw);
+    }
+  });
+
+  it('round-trips multibyte and JSON-escaped sort values through the bounded cursor', async () => {
+    // Three rows whose sort values exercise both things the byte bounds exist
+    // for: multibyte characters (a code unit is not a byte) and characters
+    // JSON escapes (the escaped spelling is longer than the stored value).
+    // Ordering is by byte: `F0 …` (the emoji) > `22` (a quote) > the bare
+    // prefix, so newest-first is row 1, row 2, row 3.
+    const base = '2026-09-09T00:00:00.000Z';
+    const rows = [
+      { id: 'é'.repeat(11), createdAt: `${base}\u{1F600}` },
+      { id: 'quote"id\\', createdAt: `${base}"` },
+      { id: 'z'.repeat(22), createdAt: base },
+    ];
+    for (const r of rows) seedExport({ id: r.id, createdAt: r.createdAt, bytes: 7 });
+
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 3; page++) {
+      const q = cursor ? `?limit=1&cursor=${encodeURIComponent(cursor)}` : '?limit=1';
+      const res = await fullList(q, account.cookie);
+      expect(res.statusCode, res.body).toBe(200);
+      const body = res.json() as {
+        entries: Record<string, unknown>[];
+        hasMore: boolean;
+        nextCursor: string | null;
+      };
+      expect(body.entries, `page ${page} holds one row`).toHaveLength(1);
+      // Verbatim: the stored sort value is echoed, not normalized or re-spelled.
+      expect(body.entries[0]!.createdAt).toBe(rows[page]!.createdAt);
+      expect(body.entries[0]!.id).toBe(rows[page]!.id);
+      seen.push(String(body.entries[0]!.id));
+      expect(body.hasMore, `page ${page} hasMore`).toBe(page < 2);
+
+      if (body.nextCursor !== null) {
+        // The producer's token is inside every bound the reader enforces.
+        const payload = JSON.parse(Buffer.from(body.nextCursor, 'base64url').toString('utf8')) as {
+          v: number;
+          ts: string;
+          id: string;
+        };
+        expect(payload.v).toBe(1);
+        expect(payload.ts).toBe(rows[page]!.createdAt);
+        expect(payload.id).toBe(rows[page]!.id);
+        const json = JSON.stringify(payload);
+        expect(Buffer.byteLength(body.nextCursor, 'utf8')).toBeLessThanOrEqual(256);
+        expect(Buffer.byteLength(json, 'utf8')).toBeLessThanOrEqual(512);
+        expect(Buffer.byteLength(payload.ts, 'utf8')).toBeLessThanOrEqual(128);
+        expect(Buffer.byteLength(payload.id, 'utf8')).toBeLessThanOrEqual(128);
+        if (page === 0) {
+          // The multibyte row: bytes and code units disagree here, which is
+          // the reason the bounds are counted in bytes.
+          expect(Buffer.byteLength(json, 'utf8')).toBeGreaterThan(json.length);
+        }
+        if (page === 1) {
+          // The escaped row: `"` and `\` each cost two bytes in JSON, one in
+          // the stored value.
+          expect(json).toContain('\\"');
+          expect(json).toContain('\\\\');
+          expect(Buffer.byteLength(json, 'utf8')).toBeGreaterThan(payload.ts.length + payload.id.length);
+        }
+      }
+      cursor = body.nextCursor;
+    }
+    expect(seen, 'every row appears exactly once, in byte order, newest first').toEqual(
+      rows.map((r) => r.id),
+    );
+
+    // The rows themselves are untouched by having been paged over.
+    const db = getDb();
+    const stored = db
+      .prepare('SELECT id, created_at FROM exports ORDER BY created_at DESC, id DESC')
+      .all() as Array<{ id: string; created_at: string }>;
+    expect(stored.map((r) => r.id)).toEqual(rows.map((r) => r.id));
+  });
+
+  it('answers an unrepresentable stored boundary with a sanitized 500 and no nextCursor', async () => {
+    // Both components are inside the 128-byte cap, the JSON is inside the
+    // 512-byte cap — and the encoded token is past the 256-byte cap, because
+    // base64url of 223 bytes is 300 characters. Migration 014 enforces none of
+    // these, so a row like this can exist; what must not happen is a page that
+    // pretends it is the whole story or a cursor the endpoint would refuse.
+    const db = getDb();
+    const boundaryTs = '9'.repeat(100);
+    const boundaryId = 'z'.repeat(100);
+    seedExport({ id: boundaryId, createdAt: boundaryTs, bytes: 11 });
+    seedExport({ id: 'a'.repeat(100), createdAt: '8'.repeat(100), bytes: 22 });
+
+    const json = JSON.stringify({ v: 1, ts: boundaryTs, id: boundaryId });
+    const encoded = Buffer.from(json, 'utf8').toString('base64url');
+    expect(Buffer.byteLength(boundaryTs, 'utf8')).toBeLessThanOrEqual(128);
+    expect(Buffer.byteLength(boundaryId, 'utf8')).toBeLessThanOrEqual(128);
+    expect(Buffer.byteLength(json, 'utf8')).toBeLessThanOrEqual(512);
+    expect(
+      Buffer.byteLength(encoded, 'utf8'),
+      'the boundary token is past the encoded cap, which is the premise',
+    ).toBeGreaterThan(256);
+
+    const before = db.prepare('SELECT * FROM exports ORDER BY id ASC').all() as Record<string, unknown>[];
+
+    // A page that would end on that boundary row: one row, more beyond it.
+    const res = await fullList('?limit=1', account.cookie);
+    expect(res.statusCode, res.body).toBe(500);
+    const body = res.json() as { error: string; code: string; nextCursor?: unknown };
+    expect(body, 'the standard sanitized 500 body, and nothing else').toEqual({
+      error: 'Internal Server Error',
+      code: 'server_error',
+    });
+    expect(body.nextCursor, 'no cursor the endpoint would refuse').toBeUndefined();
+    // Nothing of the stored row, and no cursor built from it, reaches the client.
+    expect(res.body).not.toContain(boundaryTs);
+    expect(res.body).not.toContain(boundaryId);
+    expect(res.body).not.toContain(encoded);
+    // …nor the log line the error handler writes.
+    expect(log.text()).not.toContain(boundaryTs);
+    expect(log.text()).not.toContain(boundaryId);
+    expect(log.text()).not.toContain(encoded);
+
+    // No row is dropped or rewritten by the refusal.
+    const after = db.prepare('SELECT * FROM exports ORDER BY id ASC').all() as Record<string, unknown>[];
+    expect(after, 'the refusal changes no row').toEqual(before);
+    expect(after, 'the refusal deletes no row').toHaveLength(2);
+
+    // The same two rows are readable whole when no boundary cursor has to be
+    // emitted: the failure is the cursor contract, not the rows themselves.
+    const whole = await fullList('?limit=200', account.cookie);
+    expect(whole.statusCode, whole.body).toBe(200);
+    const wholeBody = whole.json() as {
+      entries: Record<string, unknown>[];
+      hasMore: boolean;
+      nextCursor: string | null;
+    };
+    expect(wholeBody.entries).toHaveLength(2);
+    expect(wholeBody.entries.map((e) => e.id)).toEqual([boundaryId, 'a'.repeat(100)]);
+    expect(wholeBody.hasMore, 'nothing beyond the two rows').toBe(false);
+    expect(wholeBody.nextCursor, 'no page, no cursor').toBeNull();
   });
 
   it('traverses every page with non-correlated ids and timestamps, newest first, with no omissions or duplicates', async () => {

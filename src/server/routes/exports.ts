@@ -1,7 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 import { HttpError, requireFullSession } from '../plugins/auth.js';
-import type { ExportsRepository } from '../services/exports.service.js';
-import { exportCursorIsValid } from '../services/exports.service.js';
+import {
+  CursorEncodingError,
+  exportCursorIsValid,
+  type ExportPage,
+  type ExportsRepository,
+} from '../services/exports.service.js';
 import { parseBody, exportQuery } from '../utils/zod-schemas.js';
 import type { ExportListResponse } from '../../shared/types.js';
 
@@ -39,16 +43,23 @@ import type { ExportListResponse } from '../../shared/types.js';
  * the id alone was a defect: the id is a 16-byte CSPRNG value, so its order
  * carries no relation to the row's timestamp, and an id-only filter over a
  * newest-first time order silently drops rows whose random id sorts above
- * the cursor. A malformed token is a sanitized 400, the same answer as every
- * other query refusal on the route; the token is a position marker, not an
- * authentication token — the full-session gate above is unchanged.
+ * the cursor. Only one spelling of a position is a token: canonical, unpadded
+ * base64url, and anything else — padding, a character outside the alphabet, an
+ * impossible length, the unused bits of a partial group — is a malformed
+ * token. A malformed token is a sanitized 400, the same answer as every other
+ * query refusal on the route, so a probe cannot tell which rule it failed; the
+ * token is a position marker, not an authentication token — the full-session
+ * gate above is unchanged.
  *
  * The page one row beyond the limit is what answers `hasMore` and produces
  * the `nextCursor` — no second count query that a later write would race.
  * The view is live, not a snapshot: a row inserted above the position may
  * not appear in the next page, and deleting the boundary row cannot make the
  * rows behind it unreachable, because the cursor carries the position, not
- * the row's existence.
+ * the row's existence. The `nextCursor` a successful response carries is
+ * always one this route will accept back; if a stored row's sort values cannot
+ * be encoded inside the cursor's bounds at all, the response is a sanitized
+ * 500 rather than a page that quietly stops short.
  *
  * ── No cache, nothing the client may hold ───────────────────────────────────
  *
@@ -67,15 +78,27 @@ export default async function exportRoutes(
     async (req, reply): Promise<ExportListResponse> => {
       const q = parseBody(exportQuery, req.query);
       // The token is a position marker the route judges before the service
-      // reads it: a malformed cursor takes the same sanitized 400 `parseBody`
+      // reads it: anything that is not the one canonical, unpadded base64url
+      // spelling of a `v1` position takes the same sanitized 400 `parseBody`
       // gives every other query refusal, and no raw value reaches a message.
       if (q.cursor !== undefined && !exportCursorIsValid(q.cursor)) {
         throw new HttpError(400, 'invalid cursor');
       }
-      const page = opts.exports.page({
-        limit: q.limit,
-        cursor: q.cursor,
-      });
+      let page: ExportPage;
+      try {
+        page = opts.exports.page({ limit: q.limit, cursor: q.cursor });
+      } catch (err) {
+        // The one failure that is not the caller's: a stored boundary value
+        // the bounded cursor contract cannot represent (see the service's
+        // module comment). It becomes the standard sanitized 500 — the
+        // status's reason phrase and the status's own code, with no message,
+        // no row and no cursor — rather than a page that stops one row early
+        // or a `nextCursor` this same endpoint would refuse on the next
+        // request. No code is spelled here: `app.ts` maps the status, so this
+        // file adds no second spelling of the closed set.
+        if (!(err instanceof CursorEncodingError)) throw err;
+        throw new HttpError(500, 'export list could not be paged');
+      }
       reply.header('Cache-Control', 'no-store');
       return {
         entries: page.entries,
