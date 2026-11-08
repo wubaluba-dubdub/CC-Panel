@@ -903,6 +903,10 @@ bdi {
   min-inline-size: 93ch;
 }
 
+.table-exports {
+  min-inline-size: 122ch;
+}
+
 col.col-expander {
   width: 4ch;
 }
@@ -941,6 +945,10 @@ col.col-action {
 
 col.col-uuid {
   width: 40ch;
+}
+
+col.col-fingerprint {
+  width: 18ch;
 }
 
 /* `col-flex` declares no width on purpose: in a fixed layout the columns that declare none share

@@ -169,21 +169,22 @@ describe('M2.2 — the unbuilt tabs are announced, not merely invisible', () => 
         expect(tag).toContain('aria-describedby="tab-unbuilt"');
       }
     }
-    // The one real tab owns the panel and says so. M2.3 made Files a second real tab, so
-    // selection is written as an expression (`aria-selected={tab === …}`) rather than as a
-    // literal: this looks for the expression, and for a tab that is not also aria-disabled.
+    // The real tabs own their panels and say so. M2.3 made Files a second real tab and M2.4
+    // made Portability a third, so selection is written as an expression
+    // (`aria-selected={tab === …}`) rather than as a literal: this looks for the expression,
+    // and for a tab that is not also aria-disabled.
     expect(tabs.some((tag) => tag.includes('aria-selected={') && !tag.includes('aria-disabled'))).toBe(
       true,
     );
-    // The reason is published once, not five times, and it is in the accessibility tree.
+    // The reason is published once, not once per unbuilt tab, and it is in the accessibility tree.
     expect(body).toContain('id="tab-unbuilt"');
     expect(body).toContain('className="visually-hidden"');
   });
 
   it('labels each unbuilt tab with the milestone that will build it', () => {
-    // M2.3 moved `project.tabFiles` out of this list and into a real tab with its own panel.
+    // M2.3 moved `project.tabFiles` out of this list and into a real tab with its own panel;
+    // M2.4 moved `project.tabPortability` out the same way.
     const expected: [string, string][] = [
-      ['project.tabPortability', 'M2.4'],
       ['project.tabTelegram', 'M2.5'],
       ['project.tabSettings', 'M2.6'],
       ['project.tabImport', 'M2.8'],
@@ -192,7 +193,7 @@ describe('M2.2 — the unbuilt tabs are announced, not merely invisible', () => 
     for (const [key, milestone] of expected) {
       expect(body, `${key} ${milestone}`).toContain(`['${key}', '${milestone}']`);
     }
-    expect([...body.matchAll(/\['project\.tab\w+', 'M[\d.]+'\]/g)]).toHaveLength(5);
+    expect([...body.matchAll(/\['project\.tab\w+', 'M[\d.]+'\]/g)]).toHaveLength(4);
   });
 });
 

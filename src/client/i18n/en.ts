@@ -226,7 +226,7 @@ export const en = {
   'project.tabs': 'Project sections',
   'project.tabSummary': 'Summary',
   'project.tabFiles': 'Files',
-  'project.tabPortability': 'Portability — {milestone}',
+  'project.tabPortability': 'Portability',
   'project.tabTelegram': 'Telegram — {milestone}',
   'project.tabSettings': 'Settings and credentials — {milestone}',
   'project.tabImport': 'Import — {milestone}',
@@ -339,6 +339,36 @@ export const en = {
   'error.preconditionRequired': 'That save carried no version of the file. Reload it and try again.',
   'error.staleVersion': 'That file changed since it was opened, so nothing was written.',
   'error.ioFailed': 'The storage refused the operation. The volume may be full or read-only.',
+
+  // ── Export records — the metadata list (M2.4) ────────────────────────────
+  // The screen lists what the server has *recorded* about finished backup write
+  // attempts. Nothing here is a backup: the bytes cannot be created, downloaded,
+  // imported or restored from this panel yet, and every string below has to keep
+  // saying so. "Recorded" is a bookkeeping fact, never a verification claim.
+  'exports.title': 'Export records (metadata only)',
+  'exports.unavailable': 'Portable backup creation, download and import are not available yet.',
+  'exports.explain': 'These rows are metadata the server recorded about finished backup write attempts. Recorded does not mean a verified backup exists, and the bytes cannot be downloaded or restored from this panel yet.',
+  'exports.scope': 'Records are kept for this whole installation — every project, not just this one.',
+  'exports.liveView': 'Live metadata view — refresh to re-read the newest records from the server.',
+  'exports.empty': 'No export records are recorded yet.',
+  'exports.end': 'All recorded export records are listed.',
+  'exports.loadMore': 'Load more',
+  'exports.refresh': 'Refresh',
+  'exports.retry': 'Retry',
+  'exports.colWhen': 'Recorded at',
+  'exports.colRecord': 'Record',
+  'exports.colSize': 'Size',
+  'exports.colState': 'State',
+  'exports.colFingerprint': 'Fingerprint',
+  'exports.stateRecorded': 'recorded (metadata)',
+  'exports.sizeNotRecorded': 'not recorded',
+  'exports.fingerprintSummary': 'A hash of the export’s header bytes, summarised here. The whole value is in the row’s detail.',
+  'exports.fingerprintFull': 'Full metadata value',
+  'exports.fingerprintNone': 'none recorded',
+  'exports.errorLoad': 'Export records could not be loaded.',
+  'exports.errorMore': 'The next page of export records could not be loaded.',
+  'exports.errorContract': 'The server sent an inconsistent page — a load-more cursor is missing — so this list cannot be trusted. Retry, and report it if it repeats.',
+  'exports.a11yRecords': 'Export records (metadata only) — a live server view, not a backup',
 
   // ── The command palette ──────────────────────────────────────────────────
   'palette.title': 'Command palette',

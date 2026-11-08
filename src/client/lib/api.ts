@@ -2,6 +2,7 @@ import type {
   CreateProjectRequest,
   ErrorCode,
   ErrorResponse,
+  ExportListResponse,
   FileListResponse,
   FileSaveResponse,
   FileTextResponse,
@@ -461,6 +462,24 @@ export function updateProject(
  */
 export function deleteProject(uuid: string, options?: RequestOptions): Promise<void> {
   return api.del<void>(`/api/projects/${encodeURIComponent(uuid)}`, options);
+}
+
+/**
+ * `GET /api/exports?cursor=` — one page of portable export **records**, the metadata
+ * list from `docs/PORTABILITY.md` §11. This is not an export: nothing here creates,
+ * downloads or restores a backup, and there is no client call that could.
+ *
+ * The cursor is the server's own opaque token, sent back exactly as it arrived and
+ * through `encodeURIComponent` like every query value. It is never decoded, edited or
+ * built here — the token is opaque on purpose, and a client that could construct one
+ * could also skip records.
+ */
+export function listExports(
+  cursor?: string,
+  options?: RequestOptions,
+): Promise<ExportListResponse> {
+  const query = cursor === undefined ? '' : `?cursor=${encodeURIComponent(cursor)}`;
+  return api.get<ExportListResponse>(`/api/exports${query}`, options);
 }
 
 // ── The file routes (docs/FILES.md §8) ─────────────────────────────────────

@@ -54,6 +54,12 @@ export const COLUMN_CH = {
    */
   uuid: 40,
   /**
+   * An export record's fingerprint, shown summarised: twelve hexadecimal characters and an
+   * ellipsis. The whole value is unbounded-looking hex and lives in the row's detail, so the
+   * column is sized for the summary rather than for the string it came from.
+   */
+  fingerprint: 18,
+  /**
    * The one column that takes what is left. Not a width: a **minimum**, which is what the
    * table's own `min-inline-size` is computed from. A percentage would resolve against a table
    * width that itself depends on these numbers.
@@ -242,6 +248,31 @@ export const FILES_TABLE = {
   ],
 } as const;
 
+/**
+ * The project screen's Portability tab (M2.4): the export records, the metadata the server
+ * recorded about finished backup write attempts. Read-only, and the rows are bookkeeping —
+ * `exports.stateRecorded` says "recorded (metadata)" so a row can never read as a verified or
+ * downloadable backup. The id is the flex column because it is the row's unbounded text and it
+ * is the one value an operator compares character by character; the fingerprint column is its
+ * summary, and the whole value is in the row's detail. Expandable for that detail.
+ */
+export const EXPORTS_TABLE = {
+  name: 'exports',
+  caption: 'exports.a11yRecords',
+  expandable: true,
+  columns: [
+    { key: 'exports.colWhen', size: 'instant' },
+    { key: 'exports.colRecord', size: 'flex' },
+    { key: 'exports.colSize', size: 'stamp', labels: ['exports.sizeNotRecorded'] },
+    { key: 'exports.colState', size: 'scope', labels: ['exports.stateRecorded'] },
+    {
+      key: 'exports.colFingerprint',
+      size: 'fingerprint',
+      labels: ['exports.fingerprintNone'],
+    },
+  ],
+} as const;
+
 /** Every table in the client, for the scans. A table that is not here is not asserted. */
 export const ALL_TABLES: readonly TableSpec[] = [
   SESSIONS_TABLE,
@@ -249,6 +280,7 @@ export const ALL_TABLES: readonly TableSpec[] = [
   SECRETS_TABLE,
   PROJECTS_TABLE,
   FILES_TABLE,
+  EXPORTS_TABLE,
 ];
 
 export const ALL_KEY_VALUE_TABLES: readonly KeyValueSpec[] = [TELEGRAM_TABLE, PROJECT_SUMMARY_TABLE];
@@ -259,3 +291,4 @@ export type AuditColumnKey = (typeof AUDIT_TABLE)['columns'][number]['key'];
 export type SecretColumnKey = (typeof SECRETS_TABLE)['columns'][number]['key'];
 export type ProjectColumnKey = (typeof PROJECTS_TABLE)['columns'][number]['key'];
 export type FileColumnKey = (typeof FILES_TABLE)['columns'][number]['key'];
+export type ExportColumnKey = (typeof EXPORTS_TABLE)['columns'][number]['key'];

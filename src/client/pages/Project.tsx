@@ -7,11 +7,12 @@ import { useLocale } from '../i18n/index.js';
 import { ApiError, getProject } from '../lib/api.js';
 import { PROJECT_SUMMARY_TABLE } from '../lib/table.js';
 import { FileBrowser } from './files/FileBrowser.js';
+import { ExportRecords } from './portability/ExportRecords.js';
 import type { TranslationKey } from '../i18n/en.js';
 import type { ProjectDto } from '../../shared/types.js';
 
-/** Which of the two built panels is on screen. The five unbuilt tabs select nothing. */
-type Tab = 'summary' | 'files';
+/** Which of the three built panels is on screen. The four unbuilt tabs select nothing. */
+type Tab = 'summary' | 'files' | 'portability';
 
 /**
  * One project, addressed by its uuid.
@@ -21,20 +22,22 @@ type Tab = 'summary' | 'files';
  * request path and no link: a rename is a database write, so it must never be able to invalidate
  * a URL somebody has open, a bookmark, or the tab the operator is reading.
  *
- * ── Seven tabs, five of them not built ────────────────────────────────────────
+ * ── Seven tabs, four of them not built ───────────────────────────────────────
  * An unbuilt capability is a **disabled tab** rather than a missing one, so the shape of the
  * screen tells the operator what is coming and where. The pattern is the ARIA one for a tablist
  * with unavailable tabs: `aria-disabled="true"` and never the `disabled` attribute, because
  * `disabled` takes the control out of the tab order and a screen-reader user would then never
  * learn the tab exists. Each of them carries one shared `aria-describedby` pointing at a single
- * visually hidden sentence, so the reason is announced with the tab rather than published five
- * times on the page.
+ * visually hidden sentence, so the reason is announced with the tab rather than published once
+ * per tab on the page.
  *
- * ── Two panels, and the one that is off screen is also unmounted ──────────────
- * Both panels exist — `aria-controls` must always name an element that is there — and the
+ * ── Three panels, and the one that is off screen is also unmounted ───────────
+ * Every panel exists — `aria-controls` must always name an element that is there — and the
  * inactive one carries `hidden`; the Files panel mounts its browser only while active, so
- * "leave without saving" is honest: confirming discards the text for real. `dirty` is the
- * only shared state, and there is no roving tabindex — five controls that do nothing are
+ * "leave without saving" is honest: confirming discards the text for real. The Portability
+ * panel mounts its export-records listing the same way, which is also what disposes its
+ * controller: a page nobody is looking at keeps no request hanging. `dirty` is
+ * the only shared state, and there is no roving tabindex — five controls that do nothing are
  * not a keyboard interaction, so the unbuilt tabs sit in the natural Tab order.
  */
 export function Project({
@@ -154,6 +157,17 @@ export function Project({
         >
           {t('project.tabFiles')}
         </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-portability"
+          className={tab === 'portability' ? 'tab tab-on' : 'tab'}
+          aria-selected={tab === 'portability'}
+          aria-controls="panel-portability"
+          onClick={() => switchTab('portability')}
+        >
+          {t('project.tabPortability')}
+        </button>
         {UNBUILT.map(([key, milestone]) => (
           <button
             key={milestone}
@@ -226,6 +240,17 @@ export function Project({
         ) : null}
       </div>
 
+      <div
+        className="tabpanel"
+        role="tabpanel"
+        id="panel-portability"
+        aria-labelledby="tab-portability"
+        tabIndex={0}
+        hidden={tab !== 'portability'}
+      >
+        {tab === 'portability' ? <ExportRecords /> : null}
+      </div>
+
       <Dialog
         open={tabLeave !== null}
         onClose={() => setTabLeave(null)}
@@ -245,7 +270,6 @@ export function Project({
 
 /** The tabs that are specified but not built: the label key and the milestone that builds it. */
 const UNBUILT: readonly (readonly [TranslationKey, string])[] = [
-  ['project.tabPortability', 'M2.4'],
   ['project.tabTelegram', 'M2.5'],
   ['project.tabSettings', 'M2.6'],
   ['project.tabImport', 'M2.8'],

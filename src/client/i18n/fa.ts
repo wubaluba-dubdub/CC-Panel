@@ -212,7 +212,7 @@ const fa: Dict = {
   'project.tabs': 'بخش‌های پروژه',
   'project.tabSummary': 'خلاصه',
   'project.tabFiles': 'پرونده‌ها',
-  'project.tabPortability': 'قابل حمل بودن — {milestone}',
+  'project.tabPortability': 'قابل حمل بودن',
   'project.tabTelegram': 'تلگرام — {milestone}',
   'project.tabSettings': 'تنظیمات و احرازگذارها — {milestone}',
   'project.tabImport': 'درون‌ریزی — {milestone}',
@@ -324,6 +324,34 @@ const fa: Dict = {
   'error.preconditionRequired': 'این ذخیره نسخه‌ای از پرونده همراه نداشت. دوباره بخوانید و تلاش کنید.',
   'error.staleVersion': 'این پرونده پس از بازشدن تغییر کرده، پس چیزی نوشته نشد.',
   'error.ioFailed': 'فضای ذخیره‌سازی این عمل را نپذیرفت. حجم ممکن است پر یا فقط‌خواندنی باشد.',
+
+  // ── Export records — the metadata list (M2.4) ────────────────────────────
+  // The Persian half of the metadata list. Same contract as the English: these
+  // rows are bookkeeping about finished backup write attempts, never a backup.
+  'exports.title': 'رکوردهای خروجی (فقط فراداده)',
+  'exports.unavailable': 'ساخت پشتیبان قابل انتقال، بارگیری و وارد کردن آن هنوز در دسترس نیست.',
+  'exports.explain': 'این سطرها فراداده‌ای هستند که سرور دربارهٔ تلاش‌های پایان‌یافتهٔ نوشتن پشتیبان ضبط کرده است. «ضبط‌شده» به معنای وجود پشتیبان تأییدشده نیست و بایت‌ها هنوز از این پنل قابل بارگیری یا بازیابی نیستند.',
+  'exports.scope': 'رکوردها برای کل این نصب نگه داشته می‌شوند — همهٔ پروژه‌ها، نه فقط این پروژه.',
+  'exports.liveView': 'نمای زندهٔ فراداده — برای خواندن تازه‌ترین رکوردها از سرور، فهرست را نوسازی کنید.',
+  'exports.empty': 'هنوز هیچ رکورد خروجی‌ای ضبط نشده است.',
+  'exports.end': 'همهٔ رکوردهای خروجیِ ضبط‌شده در فهرست هستند.',
+  'exports.loadMore': 'بارگیری موارد بیشتر',
+  'exports.refresh': 'نوسازی',
+  'exports.retry': 'تلاش دوباره',
+  'exports.colWhen': 'زمان ضبط',
+  'exports.colRecord': 'رکورد',
+  'exports.colSize': 'حجم',
+  'exports.colState': 'وضعیت',
+  'exports.colFingerprint': 'اثر انگشت',
+  'exports.stateRecorded': 'ضبط‌شده (فراداده)',
+  'exports.sizeNotRecorded': 'ضبط نشده',
+  'exports.fingerprintSummary': 'هشِ بایت‌های سرصفحهٔ خروجی که در اینجا خلاصه شده است. مقدار کامل در جزئیات همان سطر است.',
+  'exports.fingerprintFull': 'مقدار کامل فراداده',
+  'exports.fingerprintNone': 'ثبت نشده',
+  'exports.errorLoad': 'بارگیری رکوردهای خروجی ممکن نشد.',
+  'exports.errorMore': 'بارگیری صفحهٔ بعدی رکوردهای خروجی ممکن نشد.',
+  'exports.errorContract': 'سرور صفحه‌ای ناسازگار فرستاد — نشانگر بارگیری موارد بیشتر وجود ندارد — و نمی‌توان به این فهرست اعتماد کرد. تلاش دوباره کنید و اگر تکرار شد گزارش دهید.',
+  'exports.a11yRecords': 'رکوردهای خروجی (فقط فراداده) — نمای زندهٔ سرور، نه پشتیبان',
 
   // ── The command palette ──────────────────────────────────────────────────
   'palette.title': 'فهرست فرمان‌ها',
