@@ -349,7 +349,7 @@ export const en = {
   'exports.title': 'Export records (metadata only)',
   'exports.unavailable': 'Portable backup creation, download and import are not available yet.',
   'exports.explain':
-    'These rows are metadata records that exist because the panel has listed exports. A record is bookkeeping: it does not mean a backup file exists or was verified. Portable backup creation, download, import and restore are not available yet.',
+    'These are stored metadata records. A record does not mean a backup file exists or has been verified. Portable backup creation, download, import and restore are not available yet.',
   'exports.scope': 'Records are kept for this whole installation — every project, not just this one.',
   'exports.liveView': 'Live metadata view — refresh to re-read the newest records from the server.',
   'exports.empty': 'No export records are recorded yet.',

@@ -186,7 +186,7 @@ test('English — the notice, the corrected copy and no action controls, rendere
 
   // The copy says what P18 must not: a record proves no file and no verification.
   const explain = d['exports.explain'];
-  expect(explain).toContain('does not mean a backup file exists or was verified');
+  expect(explain).toContain('does not mean a backup file exists or has been verified');
   expect(explain).toContain('Portable backup creation, download, import and restore are not available yet');
   expect(explain).not.toMatch(/backup write attempts|finished/i);
 
