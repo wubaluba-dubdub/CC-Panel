@@ -3,337 +3,438 @@
 > **DRAFT — UNREVIEWED — NOT IMPLEMENTATION-READY.**
 >
 > This document is a proposal for how a future portability/backup feature *might* use
-> `age` encryption alongside the existing CCPX container. It is not a specification, not
-> an approved change to `docs/PORTABILITY.md` or `docs/PORTABILITY-PROTOCOL-DRAFT.md`,
-> and it grants no compatibility, security, or performance claim. Nothing here has been
-> implemented, tested, reviewed, or deployed as part of writing it. No code, route,
-> migration, or configuration was added or changed to produce this document.
+> `age` encryption as an **alternative** to, or alongside, the proposed CCPX v1 envelope.
+> It is not a specification, not an approved change to `docs/PORTABILITY.md` or
+> `docs/PORTABILITY-PROTOCOL-DRAFT.md`, and it grants no compatibility, security,
+> performance, durability or deployment claim. Nothing here has been implemented,
+> reviewed, or deployed. No code, route, migration, test, dependency or configuration was
+> added or changed to produce this document. No independent review of this document has
+> taken place.
 >
-> The `§5.7 DRAFT BLOCKER` gate in `docs/PORTABILITY.md` stands untouched by this file.
-> This file neither lifts it nor implies it has been lifted.
+> The `§5.7 DRAFT BLOCKER` in `docs/PORTABILITY.md` stands untouched and remains
+> authoritative. This file neither lifts it, reinterprets it, nor implies it has been
+> lifted. `age` and CCPX v1 are **different formats**; nothing here makes an age file a
+> CCPX v1 file or the reverse.
+>
+> **Revision note.** This revision corrects factual errors in the first version of this
+> draft (wrong format description, wrong line references, a cross-install secret proposal
+> that could not work, overstated P22/P23 evidence, and claims about the export listing
+> that the code does not support). It is still unreviewed.
 
-**Label legend** — every statement below carries one of these labels:
+**Label legend** — every substantive statement below carries one of these labels:
 
-- **FACT** — observed in a named repository file or a P22/P23 artifact, with its path
-  and its limitation stated. A FACT describes what exists today; it is not a claim
-  about future behaviour.
-- **PROPOSAL** — a suggested design choice that no one has approved yet.
-- **OPEN** — a decision that must be made by a reviewer before any slice of work starts.
-- **BLOCKED** — work that cannot start until an OPEN decision is resolved and/or the
-  `§5.7` gate is cleared by a reviewer.
-- **VERIFIED EXPERIMENT** — a result reported by the P22 or P23 test runs, cited to
-  their report. It was **not** re-run for this document; it describes those runs only.
+- **EXISTING** — behaviour or text that exists in the repository today, cited by path and
+  verified symbol or section. Where it is a *design document* rather than code, the
+  citation says so. Where the claim rests on a repository search, it says
+  "search-based": a search for a term is not proof about every code path.
+- **CCPX-PROPOSAL** — the original, unimplemented CCPX v1 design in `docs/PORTABILITY.md`
+  and `docs/PORTABILITY-PROTOCOL-DRAFT.md`, gated by `docs/PORTABILITY.md` §5.7.
+- **AGE-ALTERNATIVE** — an unreviewed alternative suggested by this draft. No one has
+  approved it.
+- **SYNTHETIC EXPERIMENT** — a result reported by the P22 or P23 probe reports under
+  `~/m22-prompts/`. Those probes used synthetic data in disposable scratch outside the
+  product. They were **not** re-run for this document, and their results describe those
+  runs only — not the product, not Railway, not real data.
+- **OPEN / BLOCKED** — unknown, undecided, or unable to proceed until a reviewer decides
+  or the §5.7 gate is cleared by the project's own process.
 
-**Evidence scope for this draft** — repository files under `CC-Panel/` plus the P22 and
-P23 reports under `~/m22-prompts/`. No other milestone report is cited, no network was
-used, no package was installed, no image or deployment was touched, and no test suite
-was executed for this document.
+**Evidence scope** — repository files under `CC-Panel/` at HEAD
+`e80683108606fdc545aa9a438541077233d736fa`, plus the P22 report
+(`M2.4-P22-age-go-interoperability.report.txt`) and the P23 report
+(`M2.4-P23-synthetic-helper-staging.report.txt`). No network, installation, build,
+test suite, deployment, real backup or live service was used for this document.
 
 ---
 
 ## A. Status, scope, and limitations
 
-- **FACT** — Baseline for this document: branch `mimo_v2.5`, HEAD
-  `334a3d9f57a89a336967b47d7abbc85cb0b7e17c`, working tree clean before the file was
-  added. Limitation: that is the state at authoring time and says nothing about later
-  commits.
-- **FACT** — The only export-shaped endpoint that exists is `GET /api/exports`, which
-  lists previously exported archives under a full-session gate
-  (`src/server/routes/exports.ts:128-134`). Limitation: it reads a directory; it does
-  not create, encrypt, download, or import anything, and it performs no step-up
-  challenge.
-- **FACT** — There is no import route anywhere in `src/server/routes/` (directory
-  listing: `auth`, `audit`, `bootstrap`, `exports`, `health`, `index`, `projects`,
-  `secrets`, `security`, `sessions`, `settings`, `steps`, `storage`, `tasks`).
-  Limitation: the import half of any portability lifecycle has no entry point today.
-- **FACT** — `package.json` declares no `age` dependency
-  (`package.json:17-64`). Limitation: absence in this file says nothing about what a
-  future change might add; it only fixes the current baseline.
-- **FACT** — `AUDIT_EVENTS` contains no `export.*` or `import.*` event name
-  (`src/shared/types.ts:128-160`). Limitation: this enumerates what the type system
-  admits, not what a reviewer might later approve.
-- **FACT** — The encryption helper's AAD is derived from the logical secret scope, not
-  from a row id: project scope is `project:<uuid>`, telegram scope is
-  `secrets:telegram:bot_token`/`chat_id`, written as `secrets:<scope>:<name>`
-  (`src/server/utils/crypto.ts:23-44`). Limitation: this covers the *column* encryption
-  of secrets only; it says nothing about archive-level encryption.
-- **FACT** — `PANEL_MASTER_KEY` is the root key for that column encryption and is never
-  exported with content (`SECURITY.md`, "Key rotation"). Limitation: `SECURITY.md` also
-  records that no rotation procedure exists, so key lifecycle is an unresolved
-  concern for any restore story.
-- **Scope note (PROPOSAL)** — This document covers the *contract* only: what an
-  age-based archive would contain, how its lifecycle states would relate to existing
-  guarantees, what resource budgets would apply, and in what order implementation
-  could proceed after review. It explicitly does not cover implementation.
+- **EXISTING (code)** — The only export-related route is `GET /api/exports`
+  (`src/server/routes/exports.ts`, registered at lines 75-77 with
+  `preHandler: requireFullSession`). It calls `ExportsRepository.page()`
+  (`src/server/services/exports.service.ts:383`), which runs a keyset-paginated
+  `SELECT … FROM exports … ORDER BY created_at DESC, id DESC LIMIT ?` (line 405) over
+  the SQLite `exports` table, returning `id, created_at, bytes, state, fingerprint`,
+  with the page size clamped to 1..200 (line 384). Limitation: it is a **metadata-only
+  listing**. It does not scan a directory, open a file, create, encrypt, verify, download
+  or import anything, and it has no filename helper.
+- **EXISTING (code)** — The `exports` table (`src/server/migrations/014_exports.sql`)
+  stores no file path; its header comment calls it a "list only" table that "the list
+  route reads and nothing else writes", and `state` admits only `'recorded'`. The
+  route's own comment says a `recorded` row is not evidence that an artifact exists.
+  The only `INSERT INTO exports` found by search is in test fixtures
+  (`tests/integration/exports.test.ts`, `tests/e2e/seed-exports.ts`); search-based.
+  Limitation: there is **no export creator** and therefore **no export files, plaintext
+  or otherwise**, produced by the product today.
+- **EXISTING (code)** — Route files present in `src/server/routes/`: `api`, `audit`,
+  `auth`, `exports`, `files`, `healthz`, `metrics`, `notifications`, `projects`,
+  `security`, `sessions`, `settings`, `uploads`. No `/api/import` route exists
+  (search-based). `docs/PORTABILITY.md` §7.3 states the import route "is **not yet
+  built**".
+- **EXISTING (code)** — `package.json` declares no `age` dependency, and no Go helper
+  exists in the repository or image.
+- **EXISTING (code)** — `AUDIT_EVENTS` (`src/shared/types.ts:632`) contains no
+  `export.*` or `import.*` name. `docs/PORTABILITY.md` §11 *proposes* six such names
+  (CCPX-PROPOSAL); none exists.
+- **EXISTING (code)** — Secret column encryption (`src/server/crypto.ts`): payload
+  versions `v1`/`v2` (`PAYLOAD_VERSIONS`, line 118; documented at lines 93-117) and
+  `columnAad(table, rowId, column)` (line 154). `v1` binds `secrets:<rowId>:payload`;
+  `v2` binds `secrets:<scope>:<name>`. `SecretsRepository` writes `v2`
+  (`src/server/services/secrets.service.ts`, `WRITE_VERSION`) and reads each row under
+  the AAD its version names (`#aadFor`). Scopes in use include `telegram`
+  (`TELEGRAM_SCOPE`, `src/server/services/telegram-config.ts:17`) and `project:<uuid>`.
+  Limitation: the AAD only *binds* a ciphertext to a context; it does not decrypt
+  anything and is not a substitute for the key.
+- **EXISTING (design doc)** — `PANEL_MASTER_KEY` is permanent and has no rotation
+  procedure (`docs/SECURITY.md` §"Key rotation"; `docs/DEPLOY.md` "Before you start",
+  item 2). `docs/PORTABILITY.md` §1 concludes that "a portable export cannot contain panel
+  ciphertext" and that the export "decrypts on the way out and re-encrypts on the way
+  in".
+- **EXISTING (design doc)** — Two different import concepts exist on paper and must not
+  be confused:
+  1. **Portable export/import (R1, R2, M2.4)** — `docs/PORTABILITY.md`, a CCPX v1
+     `.ccpx` envelope between two panels (CCPX-PROPOSAL, unimplemented, gated by §5.7).
+  2. **Importing an unfinished project (R8, M2.8)** — `docs/IMPORT.md`, "Design only.
+     Nothing here is built.", a **ZIP upload** or git clone of a project tree, ZIP-only
+     per its §3.2. That ZIP is ordinary project input, not a CCPX envelope and not a
+     portability payload.
+- **Scope note (AGE-ALTERNATIVE)** — This document covers the *contract questions* an
+  age-based alternative raises: format layering, secret handling, lifecycle states,
+  resource and deployment budgets, and slice ordering. It covers no implementation.
 
 ---
 
 ## B. Compatibility and contradiction matrix
 
-**Recommended direction (PROPOSAL, single direction, pending review):** keep `age` as a
-candidate **outer stream** for the archive, keep the CCPX logical payload contract as
-the **inner document**, and treat every point where the two disagree as an explicit,
-versioned decision — never a silent amendment to either side. Under this direction
-"age-compatible" would mean *the outer encryption layer interoperates with the age
-ecosystem*, which is a narrower statement than "the archive is CCPX v1" and must never
-be read as the latter.
+**Position of this draft (AGE-ALTERNATIVE, pending review):** `age` is a *candidate*
+encryption layer. What sits inside it is **OPEN / BLOCKED** (see C.1). "Age-compatible"
+could at most mean that the outer encryption layer interoperates with the tested age
+implementations; it never means "the file is CCPX v1".
 
-| # | Item | Existing position (path) | Age-side observation (path) | Contradiction? | Resolution path |
-|---|------|--------------------------|-----------------------------|----------------|----------------|
-| B1 | Container format | CCPX is a ZIP-family container with `PK` magic (`docs/PORTABILITY-PROTOCOL-DRAFT.md:42`) | age is a streaming encryptor over arbitrary bytes; it defines no container (`P22 report`, "Interop (P22)" section) | None structurally — age can wrap CCPX bytes | **PROPOSAL:** inner = CCPX candidate bytes, outer = age stream. **OPEN:** confirm nesting direction (age-inside vs CCPX-inside) is not left implicit |
-| B2 | Key agreement | No passphrase or key-agreement concept in the export path; exports are stored plaintext on disk (`exports.service.ts:301-340`) | P22 exercised both scrypt (passphrase) and X25519 (recipient) (`P22 report`, header fields) | Yes — current exports have no confidentiality layer at rest | **OPEN:** which age mode (scrypt, X25519, or both) a future export uses, and who holds the credential |
-| B3 | Work factor / KDF cost | Not specified anywhere in the repo | TS hard-codes a `logN > 20` guard only; Go accepts `SetMaxWorkFactor` and rejects `logN-16` when capped at 15 (`P22 report`, work-factor results) | Yes — the two implementations do not share a configurable cap | **OPEN:** one explicit work-factor budget for both sides; see §E |
-| B4 | Header authenticity | N/A | P22's header-region mutation was refused by the TS implementation (`P22 report`, negative tests) | Unknown — the run only observed the TS side's refusal | **BLOCKED:** age header authentication coverage on the Go side is UNVERIFIED locally; a decision to rely on it needs its own test evidence |
-| B5 | Passphrase path | N/A | P22: wrong passphrase → `AUTH_FAILURE`, 0-byte payload (`P22 report`) | None reported | **VERIFIED EXPERIMENT** for that run only; no passphrase UX exists in the product |
-| B6 | Tamper behaviour before final tag | Import verifies integrity before trusting content (`docs/IMPORT.md` §3) | P22: truncated/tampered streams released authenticated prefixes (up to 4,128,768 B and 65,536 B) before failing (`P22 report`, tamper tests) | Yes — partial plaintext can be emitted before authentication completes | **OPEN:** an age-based import must not act on bytes until the stream authenticates; this is a contract requirement, not a property age provides by itself |
-| B7 | Payload manifest | CCPX manifest schema + caps are unresolved (`docs/PORTABILITY-PROTOCOL-DRAFT.md` §3.6, marked BLOCKED) | age carries no manifest at all | Yes — the inner document's schema is still open | **BLOCKED:** manifest caps must be decided before any inner payload is frozen |
-| B8 | Import byte budgets | Documented knobs `PANEL_IMPORT_MAX_BYTES`, `PANEL_IMPORT_MAX_UNCOMPRESSED_BYTES`, `PANEL_IMPORT_MAX_ENTRIES`, `PANEL_IMPORT_MAX_ENTRY_BYTES`, `PANEL_IMPORT_MAX_PATH_BYTES` (`docs/PORTABILITY.md` §7.2-§7.3) | None of these names appear in `src/config/env.ts`; the only related constant is `BODY_LIMIT_BYTES = 64 * 1024` for JSON bodies (`src/server/app.ts:75`) | Yes — documented budgets are not configured anywhere | **OPEN:** decide whether these knobs are added to `env.ts` or the documentation is corrected (see also `PLAN.md:313`) |
-| B9 | Secret re-encryption on restore | A destination cannot decrypt a source's columns without the source key; import must re-wrap | Column AAD is scope-derived and row-id-independent (`crypto.ts:23-44`), so a restored row can be re-encrypted under the destination key without knowing source row ids; legacy v1 AAD *is* id-based and is upgraded at boot (`crypto.ts:53-57`) | Partially — v1-format rows need the boot upgrade first | **PROPOSAL:** require the v1→v2 upgrade path to have run before any export is taken; **OPEN:** confirm this precondition |
-| B10 | Display name / description transfer | `docs/PORTABILITY.md` §2 says project display name and description transfer with a project | Migration `012_projects.sql` creates no such columns, and `project-metadata-collector.service.ts:14-15` records that the collector omits fields PORTABILITY §2 claims transfer | Yes — documented transfer vs schema reality | **OPEN:** either add the columns (migration + collector + contract update) or correct §2; this document does not do either |
-| B11 | Git metadata (branch/HEAD/remote) | `docs/PORTABILITY.md` §2 lists branch/HEAD/remote as transferred project data | No `child_process` or git invocation exists anywhere under `src/` (verified by search) | Yes — the claimed data has no source of truth in the application | **OPEN:** decide a source (export-time metadata supplied by the operator, or drop the claim); **BLOCKED** on that decision for any export format that includes it |
-| B12 | Audit events for export/import | `AUDIT_EVENTS` has no export/import names (`src/shared/types.ts:128-160`); `notification-rules.ts` matches exhaustively over that union, so any new name forces a rules update | N/A (product concern, not age-specific) | Yes — an age export/import would currently be silent in the audit log | **BLOCKED:** event names + notification rules + the audit-coverage test's expectations must be decided together |
-| B13 | Export authentication strength | `GET /api/exports` runs under a full session only; no step-up (`routes/exports.ts:128-134`) | N/A | Possible — listing archives may deserve the same step-up other sensitive reads require | **OPEN:** whether a future download/export action needs step-up; not decided here |
-| B14 | Interoperability evidence | N/A | P22: `filippo.io/age v1.2.1` ↔ `age-encryption@0.3.1`, both directions, 8 MiB, exact SHA-256 match (`P22 report`) | None for that pairing | **VERIFIED EXPERIMENT** (P22 run only). It does not establish product compatibility, and this document does not re-run it |
+| # | Item | Existing / proposed position (source) | Age-side observation (source) | Contradiction? | Status |
+|---|------|----------------------------------------|-------------------------------|----------------|--------|
+| B1 | Container format | CCPX-PROPOSAL: one `.ccpx` file = cleartext header (`magic "CCPX"`, u16 `headerLen`, header JSON), then AES-256-GCM frames, then a trailer frame carrying the manifest (`docs/PORTABILITY.md` §5, §5.7; `docs/PORTABILITY-PROTOCOL-DRAFT.md` §2.2 step 1, §3.1). §5.5 explicitly prefers this bespoke framing over `tar`/`zip`. CCPX is **not** a ZIP container. | age encrypts an arbitrary byte stream; it defines no inner container or manifest (P22/P23 used opaque synthetic bytes) | Yes — two different encrypted formats | **OPEN / BLOCKED:** inner format choice (C.1). Wrapping CCPX bytes in age does not remove CCPX's own cryptographic framing or its §5.7 blockers |
+| B2 | Key mode | CCPX-PROPOSAL: passphrase, Argon2id-wrapped data key (`docs/PORTABILITY.md` §5.1, §5.6). EXISTING: no export encryption exists, because no export creator exists (section A) | SYNTHETIC EXPERIMENT: P22 tested **scrypt passphrase** mode only (Go `NewScryptRecipient`/`NewScryptIdentity`; TS `setPassphrase`/`addPassphrase`). **X25519 recipients: untested** | Yes — KDF differs (Argon2id vs scrypt) | **OPEN:** age mode, credential holder, passphrase rules (§5.6) under scrypt |
+| B3 | KDF work factor | CCPX-PROPOSAL: KDF bounds checked before KDF work (`docs/PORTABILITY.md` §7.5; protocol draft §2.4) | SYNTHETIC EXPERIMENT (P22 §8, §9a-9b): encryption at logN 14 (TS and Go) plus a Go logN 16 fixture; Go decryption cap `SetMaxWorkFactor(15)` rejected that fixture with `WORK_FACTOR_LIMIT`, 0 B emitted; control at cap 16 passed. TS 0.3.1 has **no** decryption cap API; a hard-coded `logN > 20` guard was seen in source only, never exercised. All factors TEST ONLY | Yes — asymmetric cap | **OPEN:** decryption ceiling and encryption factor (section E) |
+| B4 | Header tamper | N/A | P22's test-data mutator **refused** offsets inside the age header region (P22 §6); this is a probe-tool guard, not an age-library result. **Header tampering is untested in P22** for both TS and Go | Unknown | **OPEN:** needs its own evidence; no flaw and no protection is inferred |
+| B5 | Wrong passphrase | N/A | SYNTHETIC EXPERIMENT: P22 both readers `AUTH_FAILURE`, 0 B (P22 §9c); P23 helper 0 B staged (P23 TEST-2) | None observed in those runs | Experiment only; no passphrase UX exists |
+| B6 | Plaintext before final tag | CCPX-PROPOSAL: verify everything, then apply (`docs/PORTABILITY.md` §7.4) | SYNTHETIC EXPERIMENT: P22 tamper released a 4,128,768 B authenticated prefix; truncations released 0, 65,536 and (Go) 131,072 B (P22 §9c). P23 staged 262,144 of 307,200 B before a corrupted final tag failed, and 196,608 B for a truncation, then removed staging (P23 TEST-2) | Yes — streaming decrypt emits authenticated prefixes before the whole stream authenticates | **AGE-ALTERNATIVE requirement:** nothing parsed as trusted, published or applied before full-stream authentication (D.2) |
+| B7 | Manifest | CCPX-PROPOSAL: manifest in a trailer frame; caps BLOCKED (protocol draft §3.6; §5.7 item 3) | age carries no manifest | Yes | **BLOCKED:** any inner document needs its own manifest/caps decision |
+| B8 | Import budgets | CCPX-PROPOSAL (design doc): `PANEL_IMPORT_MAX_BYTES`, default 2 GiB (`docs/PORTABILITY.md` §7.3) and `PANEL_IMPORT_MAX_UNCOMPRESSED_BYTES`, default 4 GiB (§7.2), "configurable defaults" (`PLAN.md` decision 4, lines 309-317). Entry count ≤ 100 000 and ratio limits are stated as fixed figures in §7.2, not as env knobs. EXISTING: neither knob appears in `src/` (search-based), including `src/server/env.ts`. Hard-coded constants exist only in disconnected helpers: `IMPORT_ENTRY_METADATA_MAX_ENTRIES_CAP = 100_000` (`src/server/utils/import-entry-metadata.ts:51`), `IMPORT_PLAN_MAX_TOTAL_ENTRIES` (`import-plan-foundation.ts:65`), `IMPORT_PLAN_MAX_PROJECTS_EXPERIMENTAL = 1_000` (:73), `IMPORT_PLAN_MAX_TARGET_UUIDS_EXPERIMENTAL = 1_000` (:83), `PATH_LIMITS` 255/4096/depth 64 (`contain-path.ts:82`). `ImportBudget` takes caller-supplied limits and reads no environment. `BODY_LIMIT_BYTES = 64 * 1024` (`src/server/app.ts:75`) | N/A | Yes — documented knobs not configured | **OPEN:** where each budget lives (env knob vs constant) |
+| B9 | Secrets across installs | CCPX-PROPOSAL: decrypt on the way out, re-encrypt on the way in; no panel ciphertext in the file (`docs/PORTABILITY.md` §1) | N/A | **Corrected:** the earlier claim that a destination can re-encrypt source-key ciphertext using scope-derived AAD was wrong — AAD cannot decrypt | **AGE-ALTERNATIVE:** see C.2 for the only viable boundary; unimplemented |
+| B10 | Display name / description | CCPX-PROPOSAL: listed as transferring (`docs/PORTABILITY.md` §2) | EXISTING: `012_projects.sql` has no such columns (search-based); `project-metadata-collector.service.ts` comment (lines 13-17) records their omission; that collector is imported only by tests (search-based) | Yes — doc vs schema | **OPEN:** add columns or correct §2; not done here |
+| B11 | Git metadata | CCPX-PROPOSAL: §6 `metadata` mode carries remote URL, branch, `HEAD`, dirty-file list; §2 lists the git remote | EXISTING: no `child_process`/`execFile`/`spawn(` in `src/**/*.ts` (search-based); the runtime image deliberately omits git (`Dockerfile` runtime-stage comment; `docs/IMPORT.md` §4.6) | Yes — no source for that data today | **OPEN / BLOCKED** for any format that carries it |
+| B12 | Audit | CCPX-PROPOSAL: six events (§11). EXISTING: none in `AUDIT_EVENTS`; `notification-rules.ts:173` is `satisfies Record<AuditEventName, AlertRule \| null>` (exhaustive); `tests/integration/audit-coverage.test.ts` requires every mutating route to map to an audit event or be listed in `UNAUDITED_MUTATING_ROUTES` | N/A | Yes — no events yet | **BLOCKED:** must land in the same slice as the routes (section F) |
+| B13 | Session strength | CCPX-PROPOSAL: `GET /api/exports` full session; creating and downloading an export, and `POST /api/import/apply`, step-up (`docs/PORTABILITY.md` §10, §11). EXISTING: the listing uses `requireFullSession`, consistent with §11; `requireStepUp` exists (`src/server/plugins/auth.ts:77`) | N/A | None for the listing | Step-up for create/download/apply stays a requirement of any age alternative |
+| B14 | Interoperability | N/A | SYNTHETIC EXPERIMENT: `filippo.io/age` v1.2.1 ↔ `age-encryption@0.3.1`, scrypt mode, logN 14, both directions, 8 MiB synthetic fixture, exact SHA-256 match (P22 §8) | None for that pairing and mode | Experiment only; not product compatibility, not X25519 |
 
-**Summary of the recommendation (PROPOSAL):** B1, B2, B9 and B14 are compatible with
-the "age outside, CCPX inside" direction; B3, B4, B6, B7, B8, B10, B11 and B12 are
-contradictions that must each become an explicit, reviewed decision before any code
-slice in §F begins. No row above is resolved by this document.
+No row above is resolved by this document.
 
 ---
 
 ## C. Payload and data contract
 
-Everything in this section is **PROPOSAL** unless labelled otherwise, and every
-sub-item marked **OPEN** blocks freezing any format.
+Everything in this section is **AGE-ALTERNATIVE** unless labelled otherwise. Every item
+marked **OPEN** or **BLOCKED** prevents freezing any format.
 
-### C.1 Envelope (PROPOSAL)
+### C.1 Layering: what goes inside age (OPEN / BLOCKED)
 
-- **PROPOSAL** — An age-based export is a single age-encrypted stream whose plaintext
-  is one CCPX candidate container. The age header carries the chosen mode (scrypt
-  or X25519) and its parameters; the container carries everything else.
-- **OPEN** — File extension and download naming. Existing plaintext exports are named
-  `YYYYMMDDTHHMMSSZ-<project-uuid>.ccpx` (`exports.service.ts:528-535`); an encrypted
-  variant needs a decided name (e.g. a suffix) because browsers, operators, and any
-  future retention sweep will key off it.
-- **OPEN** — Whether the age header may embed a filename hint. age allows it; leaking
-  a project UUID or timestamp into an unauthenticated-adjacent field is a decision, not
-  a default.
-- **BLOCKED** — Freezing the inner container: the CCPX manifest schema and its caps
-  are still unresolved (`docs/PORTABILITY-PROTOCOL-DRAFT.md` §3.6, BLOCKED). An
-  envelope cannot be more definite than what it wraps.
+- **EXISTING (design doc)** — CCPX v1 bytes are themselves an encrypted envelope
+  (cleartext header, AES-256-GCM frames, trailer; `docs/PORTABILITY.md` §5). They are
+  **not** a logical payload. The logical document CCPX would protect (settings,
+  projects, credentials, optional workspace files; §1, §2, §6) is a separate thing.
+- **OPEN / BLOCKED** — Two candidate layerings. Neither is approved:
+  1. **Full CCPX v1 envelope inside age.** Keeps one existing design, but it is double
+     encryption with two KDFs (scrypt outside, Argon2id inside) and two passphrase or
+     key decisions. It removes **none** of CCPX's bespoke framing, nor any of the §5.7
+     blockers (serialization, AAD, trailer framing, bounded reader). age would add a
+     layer, not replace one.
+  2. **A new, versioned logical payload inside age.** age provides the encryption and
+     the stream authentication, so the inner document needs no frame crypto of its
+     own. But it is a **new format**, not CCPX v1. It would still need its own
+     serialization, versioning (cf. `docs/PORTABILITY.md` §9), manifest and caps
+     (cf. protocol draft §3.6), and entry-type rules. Choosing a generic container
+     (`tar`/`zip`) would bring back the entry-type rejection work that §5.5 cites as the
+     reason for bespoke framing.
+- **BLOCKED** — Choosing between these is a reviewer decision that interacts with
+  `docs/PORTABILITY.md` §5.5 and §5.7. This document does not choose.
+- **OPEN** — Transport filename and extension. `docs/PORTABILITY.md` §10 proposes
+  `panel-export-<YYYY-MM-DD>-<token>.ccpx` for CCPX (CCPX-PROPOSAL; no code implements
+  it). An age file would need a distinct name or extension, so it is not mistaken for
+  CCPX v1.
+- **AGE-ALTERNATIVE constraint** — A transport filename is **not** authenticated by age
+  and must not be trusted on import. The earlier claim that age's header carries an
+  embedded filename hint has been **removed**: no primary source for it was checked. Any
+  metadata that must be trusted (format version, source install id, creation time) would
+  have to live **inside** the authenticated plaintext, and be trusted only after
+  full-stream authentication (D.2). An outer cleartext metadata wrapper would be a
+  separate, unapproved design.
 
-### C.2 Logical payload (PROPOSAL, subject to the existing CCPX contract)
+### C.2 Secrets across installs (AGE-ALTERNATIVE, unimplemented)
 
-- **PROPOSAL** — The inner document follows the CCPX candidate contract as written,
-  with these *proposed* deltas, each of which is an **OPEN** decision rather than an
-  amendment:
-  - secrets are carried as ciphertext-to-be-rewrapped, not as plaintext: the archive
-    holds source-key ciphertext, and the destination re-encrypts under its own
-    `PANEL_MASTER_KEY` using the scope-derived AAD (`crypto.ts:23-44`);
-  - legacy v1-format secret rows (id-based AAD, `crypto.ts:53-57`) are excluded until
-    the boot upgrade has run — **OPEN:** whether that is a precondition or a
-    conversion step;
-  - project display name and description are **not** claimed as transferred until
-    B10 is resolved (migration `012_projects.sql` has no such columns);
-  - git branch/HEAD/remote are **not** claimed as transferred until B11 is resolved
-    (no git source of truth exists under `src/`).
-- **OPEN** — Identity policy on restore: preserve the source project UUID or assign a
-  new one? Existing import planning keys deduplication on name/URL and refuses
-  existing ids unless explicitly allowed (`PROJECT_IDS_ALLOW_IMPORT_EXISTING`,
-  `import-plan-foundation.ts:200-203`), which suggests id preservation is the harder
-  path — but the choice is a reviewer's, not this document's.
-- **OPEN** — Timestamp fidelity: which timestamps survive verbatim, which are
-  re-stamped at import, and whether audit rows are recreated as history or as a
-  single import event (ties to B12).
+- **EXISTING (code)** — A destination panel cannot decrypt source ciphertext. The
+  ciphertext is AES-256-GCM under an HKDF subkey of the **source** `PANEL_MASTER_KEY`
+  (`src/server/crypto.ts`). AAD (`columnAad`, `v1`/`v2`) only binds context; it decrypts
+  nothing. The earlier draft's "re-encrypt source ciphertext using the scope-derived AAD"
+  was **wrong** and has been removed.
+- **AGE-ALTERNATIVE — the only viable boundary**, consistent with
+  `docs/PORTABILITY.md` §1. It is not implemented:
+  1. On export, the **source** panel decrypts the authorized secrets with its own key
+     (via `SecretsRepository`, which returns `SecretString`).
+  2. The logical secret values travel only inside the age-encrypted transfer.
+  3. On import, only after full-stream age authentication and complete validation
+     (D.2), the **destination** panel encrypts each value under its **own**
+     `PANEL_MASTER_KEY`, with the correct `v2` scope/name AAD for that destination
+     row. Example: `project:<uuid>` for the destination project's UUID, and a new UUID
+     for "import as a copy" (`docs/PORTABILITY.md` §4.3).
+  4. The source master key is **never** transported.
+- **OPEN** — Plaintext exists transiently on both sides: in process memory, and possibly
+  in private staging (D.2). It must never enter logs, audit metadata, response bodies or
+  unprotected files. Whether plaintext may touch a persistent volume at all — and if so,
+  its file mode, cleanup, and cleanup after a crash — is **OPEN**. No memory zeroization
+  is claimed; P23 itself states that JavaScript and Go cannot guarantee it.
+- **EXISTING (code)** — Legacy `v1` secret rows are rewritten to `v2` at boot by
+  `SecretsRepository.upgradeLegacyPayloads()` (`secrets.service.ts:227`, called from
+  `src/server/app.ts:758`). This needs the source key and runs locally; it is not a
+  cross-install mechanism. `users.totp_secret_encrypted` also uses the `v1` default
+  (`crypto.ts` comment, lines 113-116), but TOTP is excluded from transfer anyway.
+  Under this boundary the version of a source row only matters to the source's own
+  decrypt step. Whether every source secret row decrypts at export time is **OPEN**
+  (unverified for real installs).
+- **EXISTING (design doc) — exclusions preserved** (`docs/PORTABILITY.md` §2): the admin
+  account and password hash, TOTP secret and recovery codes, sessions, base path, audit
+  log (replaced by one `import.applied` row), `PANEL_MASTER_KEY`, per-project hook token
+  and panel-wide hook shared secret (regenerated by import). Conversation history is
+  off by default, behind an explicit checkbox. This draft adds no behaviour for any
+  other field.
+- **OPEN** — Display name/description (B10) and git metadata (B11) are not claimed as
+  transferable until those rows are resolved.
+- **OPEN** — Identity policy. The CCPX-PROPOSAL (§4.3) is: UUID absent → create; UUID
+  present → skip by default; slug taken → deterministic rename. EXISTING (code, test-only
+  use): the disconnected planner `src/server/utils/import-plan-foundation.ts` assigns
+  `skip_existing` to a source UUID already in the target list, and
+  `candidate_requires_resolution` otherwise. It does no slug or name/URL deduplication
+  and authorizes nothing (its own header comment).
+- **OPEN** — Timestamp fidelity, and the single `import.applied` audit row versus history
+  (§2, "The audit log specifically").
 
-### C.3 Entry and path contract (reusing existing policy)
+### C.3 Entry and path contract (reuse existing helpers)
 
-- **FACT** — Entry containment, component length, symlink refusal, denylist matching,
-  and size budgets already exist for imports: `contain-path.ts` (4096-byte path,
-  255-byte component), `import-entry-path.ts` (symlink/denylist), `import-budget.ts`
-  (size budget), `import-plan-foundation.ts` (plan limits). Limitation: these run in
-  the import *planning* path; none of them has been exercised against an age-decrypted
-  stream because no such stream is produced by the product.
-- **PROPOSAL** — An age-based import must feed decrypted bytes through exactly these
-  existing checks rather than a parallel set, so that path policy has one home.
-- **BLOCKED** — Until an import route exists (section A) and the budget knobs in B8
-  are decided, this proposal has no code path to attach to.
+- **EXISTING (code)** — Helpers that exist today:
+  - `src/server/utils/contain-path.ts`: `validateRelativePath`, a pure lexical check
+    using `PATH_LIMITS` (255-byte component, 4096-byte path, depth 64). Its
+    `resolveInProject` does the `lstat`/`realpath` symlink refusal and is called by
+    `src/server/services/files.service.ts` (search-based).
+  - `import-entry-path.ts`: lexical validation of one prospective import entry. It is
+    explicitly "Disconnected", reuses `validateRelativePath`, and deliberately does
+    **not** call `resolveInProject`: no symlink handling, no containment, no filesystem.
+  - `import-budget.ts`: an in-memory counter with caller-supplied limits.
+  - `import-entry-metadata.ts` and `import-plan-foundation.ts`: both "Disconnected".
+
+  Limitation: the import helpers are imported only by unit/integration tests
+  (search-based). No product import path runs them, and none has seen age-decrypted
+  data. There is no denylist in `import-entry-path.ts`.
+- **AGE-ALTERNATIVE** — Any future import must reuse these helpers, plus a real
+  containment check at write time, rather than a parallel set.
+- **BLOCKED** — No import route exists (section A), and the budget placement (B8) is
+  undecided.
 
 ### C.4 What the contract must not claim (constraint)
 
-- **FACT** — `docs/PORTABILITY.md` §5.7 states that restore has not been demonstrated
-  and that compatibility and implementation readiness are not established. Limitation:
-  this draft does not and cannot soften that statement; it is reproduced here only to
-  keep the constraint visible.
-- **PROPOSAL** — Any future sentence of the form "age-based exports are compatible
-  with X" must name the exact versions tested, the exact byte counts, and the exact
-  direction — the discipline the P22 report follows — and must still be reviewed
-  before it enters a specification.
+- **EXISTING (design doc)** — `docs/PORTABILITY.md` §5.7 is marked "DRAFT BLOCKER — not an
+  implementation-ready interoperable contract". It must be re-marked only after its listed
+  prerequisites are specified and reviewed. This draft does not soften that and is not
+  such a review.
+- **AGE-ALTERNATIVE** — Any future compatibility sentence must name the exact versions,
+  mode (scrypt vs X25519), work factors, byte counts and direction tested. It must
+  still be reviewed before it enters a specification. P22 supports only: scrypt, logN 14,
+  the two named versions, both directions, one 8 MiB synthetic fixture.
 
 ---
 
 ## D. Lifecycle state machine
 
-All states below are **PROPOSAL**. They are drawn from behaviour that already exists
-(skip-default, verify-before-apply, per-entry publish atomicity) and from behaviour
-that is explicitly missing (multi-entry atomicity, retention).
+All states below are **AGE-ALTERNATIVE**. No part of the import lifecycle exists in the
+product today. P23 is cited only for what one synthetic probe showed.
 
-### D.1 Export side (PROPOSAL)
-
-```
-requested -> staging -> encrypted -> stored -> listed -> (retention: swept | kept)
-```
-
-- **FACT** — Today only the `listed` state has code: `GET /api/exports` reads
-  `/data/exports` (`routes/exports.ts:144-151`). Limitation: `requested`, `staging`,
-  `encrypted`, and `swept` do not exist.
-- **FACT** — `/data/exports` and `/data/exports/incoming` are created at container
-  start (`entrypoint.sh:73-74`). Limitation: directories existing is not a retention
-  policy; no sweep or age-out code exists anywhere in `src/`.
-- **OPEN** — Retention: how long an export is kept, what sweeps it, and what happens
-  when the volume fills. **BLOCKED** on that decision; a naive sweep over a shared
-  volume is exactly the kind of destructive default this project avoids.
-
-### D.2 Import side (PROPOSAL)
+### D.1 Export side (AGE-ALTERNATIVE)
 
 ```
-received -> authenticated -> planned -> verified -> applied | skipped -> committed
-                 |              \-> rejected (budget, path, plan failure)
-                 \-> rejected (decryption failure: no bytes consumed)
+requested -> building (private staging) -> encrypted -> verified -> recorded -> listed
+                                                                   -> (retention: swept | kept)
 ```
 
-- **FACT** — The existing planning path already produces `skip_existing` /
-  `candidate_requires_resolution` statuses and caps total plan entries at
-  100000 with per-project/target caps of 1000 (`import-plan-foundation.ts:76-80`,
-  `:195-206`). Limitation: planning exists for the *existing* import concept only;
-  it has never seen an age stream.
-- **PROPOSAL** — `authenticated` is a hard gate: no byte of the inner container is
-  parsed, planned, or written until the age stream authenticates. This follows
-  directly from B6 (P22 observed authenticated prefixes released before failure) and
-  is the one place where the state machine encodes a lesson from evidence rather than
-  from code.
-- **PROPOSAL** — `skipped` remains the default outcome for anything already present;
-  skip-existing is the standing default and stays that way.
-- **FACT** — Overwrite is blocked in the current contract: `docs/PORTABILITY-PROTOCOL-DRAFT.md`
-  §5.2 marks overwrite as BLOCKED pending durable journal, crash-phase divergence
-  handling, same-filesystem rename, WAL/fsync, and concurrency design. Limitation:
-  this draft does not reopen that; overwrite stays disabled.
-- **FACT** — Per-entry publish is atomic and never overwrites: P23 confirmed a partial
-  plaintext file (262144 of 307200 bytes) reached staging before a final-tag failure
-  and was then removed, and that publishing never overwrites an existing target
-  (`P23 report`, results). Limitation: that is *per entry*, not per archive.
-- **OPEN / contradiction** — Multi-entry atomicity: if an import applies 40 entries
-  and fails on the 41st, the destination is mid-way. P23's evidence covers single-file
-  cleanup only; there is no durable journal today. The honest contract sentence is
-  "each entry publishes atomically; the set does not," which is weaker than a restore
-  promise — **BLOCKED** on the same journal question that blocks overwrite
-  (`PORTABILITY-PROTOCOL-DRAFT.md` §5.2).
+- **EXISTING (code)** — Only `listed` has code: `GET /api/exports` reads metadata rows from
+  the SQLite `exports` table (section A). No state before it exists, and nothing writes the
+  table outside tests (search-based).
+- **EXISTING (code)** — `$DATA_DIR/exports` and `$DATA_DIR/exports/incoming` are created
+  at start (`entrypoint.sh` `LAYOUT_DIRS`, lines 73-74; `src/server/app.ts`
+  `ensureDir` calls, lines 325-326, whose comment says "The export feature is not
+  built"). Limitation: a directory existing is not a retention policy. No sweep of
+  either directory exists in `src/` (search-based). The retention sweep in
+  `docs/PORTABILITY.md` §10 and the boot sweep of `incoming/` in `PLAN.md` decision 4
+  are design only.
+- **CCPX-PROPOSAL** — Write to the volume, verify by reading back, then offer the
+  download (`docs/PORTABILITY.md` §10). Any age alternative should keep verify-after-write.
+- **OPEN / BLOCKED** — Retention and behaviour when the volume fills.
 
-### D.3 Failure and re-entry (PROPOSAL)
+### D.2 Import side (AGE-ALTERNATIVE)
 
-- **PROPOSAL** — Every rejection state leaves the destination exactly as it was:
-  rejected decrypt → nothing read; rejected plan → nothing written; failed apply →
-  staging removed (as P23 observed) and no target overwritten.
-- **OPEN** — Whether a partially-applied import is resumable or must be retried from
-  zero. Resume implies the durable journal of D.2; without it, "retry from zero"
-  assumes the operator can identify and remove what was applied, which is not
-  currently guaranteed by any code path.
+Four activities are kept distinct: **reading** ciphertext, **private staging** of
+decrypted bytes, **trusted parsing**, and **applying** to the destination.
+
+```
+received (ciphertext in incoming/, counted against byte budget)
+  -> decrypting (ciphertext read; authenticated plaintext prefixes MAY be written to
+  |              private staging; nothing parsed as trusted, nothing published)
+  |    \-> rejected-before-apply: auth/KDF-cap/integrity/truncation/budget/timeout
+  |          (ciphertext may have been read and prefixes staged; staging removed on
+  |           normal failure; nothing published or applied)
+  -> authenticated (whole age stream authenticated to EOF)
+  -> parsed + validated (paths, budgets, manifest, versions) -> planned (dry run)
+  |    \-> rejected-before-apply: path/budget/plan/version failure (nothing applied)
+  -> applying  -> applied (skip / create only)
+       \-> failed-during-apply (destination state NOT guaranteed unchanged; see D.3)
+```
+
+- **SYNTHETIC EXPERIMENT** — In P23's one-file staging/publish workflow (P23 TEST-2), a
+  corrupted final tag left 262,144 of 307,200 plaintext bytes in private staging
+  before the failure. A truncation left 196,608 B. A wrong passphrase, a modified first
+  chunk, and the logN-16 cap rejection (P23 TEST-3) left 0 B. In every case staging was removed after
+  the child was reaped, and nothing was published. Publish used create-if-absent
+  (link then unlink). A publish onto a pre-existing final file failed with
+  `final-exists` and left it byte-identical (P23 TEST-1). Limitation: one synthetic file
+  in disposable scratch. It is **not** per-entry import publication, not an
+  implemented feature, not multi-file or cross-project, not database-coupled. P23 states
+  that it is no proof against hostile paths, symlinks, races, crash or power loss.
+- **AGE-ALTERNATIVE requirement** — Successful full-stream age authentication must
+  precede any trusted parsing, planning, publication or application. Decrypted bytes
+  **can** be written to private staging before then (P23 shows this). So the contract
+  must not claim "no bytes written" on a failed decrypt. It must claim only "nothing
+  published or applied".
+- **OPEN** — Staging design: where plaintext staging lives (process memory vs
+  `/data/exports/incoming` on the persistent volume), file modes, byte caps, cleanup on
+  normal failure, cleanup after restart, and confidentiality of plaintext left on a
+  persistent Railway volume after a crash.
+- **CCPX-PROPOSAL (tentative initial-release requirements)** — Skip-by-default for
+  existing UUIDs; overwrite and import-as-copy only by explicit per-project opt-in
+  (`docs/PORTABILITY-PROTOCOL-DRAFT.md` §5.1). Overwrite is **BLOCKED** pending a durable
+  journal, crash-phase recovery, same-filesystem checks, the SQLite commit boundary,
+  concurrency control and fsync semantics (§5.2). This draft proposes the age alternative
+  ship, if ever, with overwrite **disabled**.
+- **BLOCKED** — Cross-file and file-plus-database durability. The CCPX-PROPOSAL in
+  `docs/PORTABILITY.md` §8 (staging, renames, then one SQLite transaction last, no
+  journal) is itself qualified by protocol draft §5.2/§5.3, which record P7 evidence of
+  DB/filesystem divergence after a simulated crash.
+
+### D.3 Failure and re-entry (AGE-ALTERNATIVE)
+
+- **Rejection before apply** (decrypt, authentication, validation or plan failure): the
+  contract aims for "destination projects, files and database rows unchanged". Normal-
+  failure cleanup removes staging. Limitation: this holds only for a failure the process
+  survives. It does not cover a process crash, container restart or power loss, after
+  which staging may remain. Restart cleanup is OPEN (D.2).
+- **Failure during apply**: the contract **cannot** promise "destination exactly
+  unchanged" without a durable atomic or journal design, which does not exist. It can
+  promise only what a reviewed design proves. **BLOCKED** with §5.2.
+- **OPEN** — Resume vs retry-from-zero after a partial apply. Both depend on the
+  blocked durability design. No code today can identify what a partial apply wrote.
 
 ---
 
 ## E. Resource and Railway budgets
 
-Every number here is either an observed bound from evidence or a gap. Nothing is
-presented as an accepted budget.
+Every number here is either an observed value from a synthetic experiment or a gap.
+Nothing is an accepted budget.
 
-- **VERIFIED EXPERIMENT** — scrypt cost: P22 ran TS with `logN=14` and Go with
-  `logN=15` (`P22 report`, test factors). Both completed. Limitation: those are test
-  parameters, not production selections; the reports label them TEST ONLY.
-- **FACT** — The two implementations' caps differ: Go's `SetMaxWorkFactor(15)` rejected
-  a `logN=16` header in 0 ms without running the KDF, with a non-vacuous control at
-  16 (`P22 report`); the TS implementation has only a hard-coded `logN > 20` guard and
-  no configurable cap (`P22 report`). Limitation: no shared, configurable ceiling
-  exists in either codebase today.
-- **OPEN** — Work-factor budget: one explicit maximum `logN` agreed for both
-  implementations, plus what a receiving side does with a header above it (refuse, as
-  Go did — or accept, as TS currently would below 21). **BLOCKED** on this decision;
-  it is simultaneously a memory budget (scrypt cost is attacker-controllable up to the
-  cap) and a compatibility knob.
-- **FACT** — Per-file caps are not resource budgets: P22's own conclusion is that a
-  per-file cap says nothing about KDF memory or aggregate CPU (`P22 report`,
-  limitations). Limitation: none of the byte-size knobs in B8 bounds CPU or memory.
-- **OPEN** — Aggregate budgets for a restore: total uncompressed bytes, entry count,
-  path bytes, and wall-clock time. The names in `docs/PORTABILITY.md` §7.2-§7.3 are a
-  starting point but exist in no config file (B8); `BODY_LIMIT_BYTES` (`app.ts:75`)
-  applies to JSON request bodies and would not cover a multipart or streamed upload.
-- **FACT** — Concurrency: P23 established at-most-one helper process with a queue cap
-  of 1 (`P23 report`), and the reports state plainly that this is not a hard memory
-  bound, not a zeroization proof, and not a Railway acceptance test. Limitation: no
-  bounded queue or timeout/IPC machinery exists in the product.
-- **FACT** — Deployment shape: one service, one persistent volume, one replica, and
-  restarts are expected (`docs/DEPLOY.md:52`, `docs/PORTABILITY-PROTOCOL-DRAFT.md` §8).
-  Limitation: this is the documented assumption, not a tested one for portability;
-  this document ran no deployment.
-- **OPEN** — Disk headroom: an export writes a full archive under `/data/exports`; a
-  restore writes staging under `/data/exports/incoming` plus the destination project
-  tree. No free-space check exists (searched: none in `src/`). **BLOCKED** on deciding
-  a minimum-free-space policy before any large transfer is attempted.
-- **OPEN** — Streaming vs buffering: age decryption is a stream, but the CCPX inner
-  document's zip structure may require central-directory access at the end; whether
-  the inner payload can be processed incrementally or must be materialised first is an
-  unresolved design question with direct memory consequences.
+- **SYNTHETIC EXPERIMENT (P22 §8, §9a; TEST ONLY)** — Encryption work factor: TS
+  `ts-enc-14` and Go `go-enc-14` both encrypted at logN 14. A Go logN 16 fixture was
+  created for the cap test. Decryption cap: Go `SetMaxWorkFactor(15)` accepted logN 14
+  files and rejected the logN 16 fixture, with `WORK_FACTOR_LIMIT`, 0 B emitted,
+  recorded op time 0 ms and ~2.8 MB peak RSS. The non-vacuous control
+  `SetMaxWorkFactor(16)` decrypted the same file. Go did **not** encrypt at logN 15; 15
+  was only a decryption cap. Limitation: "0 ms" is a rounded timer reading for one
+  run. It does not prove the absence of all work or any general resource bound.
+- **SYNTHETIC EXPERIMENT (P22 §9b)** — TS `age-encryption@0.3.1` exposes no decryption
+  cap; the TS reader decrypted the logN 16 fixture. The `logN > 20` guard was seen in
+  source and never exercised.
+- **SYNTHETIC EXPERIMENT (P22 §11; P23 §8, §15)** — A per-file work-factor cap is not a
+  resource boundary. It does not cap total memory, concurrent KDFs or CPU.
+- **OPEN / BLOCKED** — One explicit decryption ceiling and encryption factor. With the
+  TS library this cannot be enforced by configuration (no cap API), which bears on
+  any TS-only design.
+- **SYNTHETIC EXPERIMENT (P23 TEST-6, §9)** — One synthetic Node supervisor admitted at
+  most one active helper operation, with a queue of capacity 1 and a third request
+  rejected. P23 states this is a single-operation policy, not a global scheduler or
+  memory bound. Limitation: no queue, helper, timeout or IPC machinery exists in the
+  product.
+- **OPEN** — Aggregate import budgets (bytes, uncompressed bytes, entries, path bytes,
+  wall-clock time) and their placement (B8). `BODY_LIMIT_BYTES` (`app.ts:75`) covers
+  ordinary JSON bodies. `docs/PORTABILITY.md` §7.3 proposes a scoped route-level
+  exception for the import upload, not yet built.
+- **EXISTING (design doc / config)** — Deployment shape: one SQLite file on one volume,
+  exactly one replica (`docs/DEPLOY.md` "Before you start", item 1; "One service, one
+  volume, one replica." in §4; `.railway/railway.ts` `replicas: { "ams": 1 }`). Restarts
+  happen: with App Sleeping on, "every sleep is a restart" (`docs/DEPLOY.md` §9).
+  Limitation: these are documented assumptions. No portability behaviour has been
+  tested on Railway (`docs/PORTABILITY-PROTOCOL-DRAFT.md` §1, Phase 6 "Not started").
+  Railway fsync and volume guarantees are unverified (§5.2/§5.3). This draft ran no
+  deployment.
+- **OPEN** — Free space. EXISTING (code): a disk reading exists (`readDisk`, which uses
+  `statfsSync`, in `src/server/services/resources.service.ts:273-278`). It is used by
+  `ProjectStoreService.checkDisk()` as a percentage-threshold guard on project creation
+  (`project-store.service.ts`). There is **no** import- or export-specific free-space
+  check. `docs/PORTABILITY.md` §7.2 (512 MiB floor) and `PLAN.md` decision 4 (re-check
+  during the write) are design only.
+- **OPEN** — Streaming vs buffering of the inner document depends on the C.1 choice.
+  A manifest-in-trailer design (CCPX §5.4) cannot validate entries against the manifest
+  until the end. Under either layering, trusted parsing waits for full-stream
+  authentication (D.2), so plaintext must be staged or held somewhere — a memory/disk
+  budget question that remains OPEN.
 
 ---
 
 ## F. Implementation slices (dependency-ordered)
 
-Each slice lists what it needs before it can start. **BLOCKED** means the listed
-precondition is unmet as of this draft; no slice below has been started, and this
-document starts none of them.
+No slice has started, and this document starts none. **Rule applied throughout:** a slice
+that exposes a sensitive action publicly must carry its authorization (full session /
+step-up), its audit events, its notification rules, its `audit-coverage` mapping and its
+`EXPECTED_ROUTE_TREE` update **in the same slice**. Audit and authorization never trail
+the route.
 
-- **S0 — Reviewer decisions (BLOCKED on review).** Resolve, as decisions, every
-  **OPEN** row: B2/B3/B4/B6/B8/B10/B11/B12/B13, C.1 extension and header hint, C.2
-  identity and timestamp policy, D.1 retention, D.2/D.3 journal and resume, E
-  work-factor/aggregate/disk budgets. Nothing else may proceed first; this is the
-  slice that turns OPEN into decided.
-- **S1 — Gate handling (BLOCKED on S0 and on reviewer action).** Only after approval
-  may `docs/PORTABILITY.md` §5.7 be revisited, and only by the reviewer's process.
-  This document does not touch it.
-- **S2 — Envelope specification (BLOCKED on S0, and on §3.6 manifest caps).** Freeze
-  the outer name, header rules, mode selection, and the inner container version. Output
-  is a reviewed spec amendment, not code.
-- **S3 — Dependency and configuration (BLOCKED on S2).** Add an age implementation and
-  the config knobs decided in B8 and E (work factor, byte/entry/time budgets) to
-  `env.ts`, with tests. Precondition: exact dependency choice and version pinned by
-  review; nothing is installed by this draft.
-- **S4 — Export path (BLOCKED on S3 and on D.1 retention).** A route that builds a
-  CCPX candidate, encrypts it to `/data/exports`, records an audit event (B12), and
-  respects the retention policy. Precondition: audit event names exist and the
-  download/export authentication level (B13) is decided.
-- **S5 — Import path (BLOCKED on S3, S4, and D.2).** A route that authenticates
-  before parsing, runs the existing plan/verify/apply pipeline with skip-default,
-  re-wraps secrets under the destination key, and never overwrites. Precondition: the
-  journal question (D.2) is at least answered for the non-overwrite case, and the
-  route is added to `EXPECTED_ROUTE_TREE` in `tests/integration/secret-leak.test.ts`
-  in the same change, per that file's standing rule.
-- **S6 — Audit and notification wiring (BLOCKED on B12).** New `AUDIT_EVENTS` names
-  plus exhaustive `notification-rules.ts` updates plus the audit-coverage test's
-  expectations, in one change.
-- **S7 — Interoperability and acceptance evidence (BLOCKED on S4/S5 existing).**
-  Re-run interoperability checks against the pinned versions, exercise the negative
-  paths (wrong passphrase, tampered header, oversized work factor, budget overflow),
-  and only then, separately, consider any deployment-shaped acceptance — which this
-  document explicitly does not perform or promise.
+- **S0 — Reviewer decisions (BLOCKED on review).** Resolve as decisions: C.1 layering and
+  inner format, B2 mode, B3/E work factors, B4 header-tamper evidence, B8 budget
+  placement, B10/B11, C.2 staging and identity policy, D.1 retention, D.2 staging
+  design, D.3 durability, E free-space and aggregate budgets.
+- **S1 — Gate handling (BLOCKED on S0 and reviewer action).** Only the project's own review
+  process may revisit `docs/PORTABILITY.md` §5.7 or decide that an age alternative
+  replaces or sits beside it.
+- **S2 — Format specification (BLOCKED on S0/S1).** A reviewed spec for the chosen inner
+  format, its versioning, manifest and caps, plus test vectors. Documentation only.
+- **S3 — Disconnected library work (BLOCKED on S2).** Dependency choice pinned by review.
+  Codec, staging and budget helpers with unit tests. **No route**, no public action.
+- **S4 — Export, end to end (BLOCKED on S3 and D.1).** In **one** slice: the
+  `POST /api/exports` / download routes with step-up (§10/§11), the `export.*` events in
+  `AUDIT_EVENTS`, `notification-rules.ts` entries, `audit-coverage.test.ts` mappings,
+  `EXPECTED_ROUTE_TREE` updates, verify-after-write and retention.
+- **S5 — Import dry run and apply, skip/create only (BLOCKED on S3, D.2 staging design,
+  and D.3).** In **one** slice: routes with their session/step-up gates, the `import.*`
+  events, notification rules, the audit-coverage mapping and `EXPECTED_ROUTE_TREE`.
+  Full-stream authentication before trusted parsing. The C.2 secret boundary
+  (destination re-encrypts plaintext values under its own key; no ciphertext
+  re-wrapping). Overwrite disabled.
+- **S6 — Overwrite (BLOCKED on protocol draft §5.2).** Only after a durable recovery
+  protocol is designed, reviewed and tested.
+- **S7 — Acceptance evidence (BLOCKED on S4/S5).** Interop re-checks against pinned
+  versions; header-tamper, X25519 (if chosen), budget and crash/restart tests; and only
+  then, separately, any Railway staging acceptance. This document performs and promises
+  none of it.
 
-**Ordering rationale (PROPOSAL):** S0 → S1 → S2 is decision-first so that no format is
-frozen by accident; S3 precedes S4/S5 because both paths need the same dependency and
-budgets; S6 trails the routes because audit names should describe routes that exist;
-S7 is last because evidence about a feature that does not exist yet would be
-evidence about nothing.
+**Ordering rationale (AGE-ALTERNATIVE):** decisions before formats; disconnected code
+before routes; and every publicly reachable sensitive action ships together with its
+authorization and audit, so that no deployed build ever has an unaudited export or import.
 
 ---
 
-*End of draft. DRAFT — UNREVIEWED — NOT IMPLEMENTATION-READY. This file is a new,
-unreviewed document; it is not an amendment to any approved contract, and it confers
-no compatibility or implementation-readiness claim on anything.*
+*End of draft. DRAFT — UNREVIEWED — NOT IMPLEMENTATION-READY. Not an amendment to any
+approved contract. It confers no compatibility, security, durability, deployment or
+implementation-readiness claim, and it does not alter `docs/PORTABILITY.md` §5.7.*
