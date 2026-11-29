@@ -82,7 +82,26 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY package.json ./
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod 0755 /entrypoint.sh
+
+# `COPY` carries the build-context file modes with it, and Git records no modes at
+# all — only "is executable". A checkout or archive extraction under a restrictive
+# umask (umask 077) therefore puts the tracked tree on disk as 0600, those modes land
+# root-owned in this image, and after entrypoint.sh drops to uid 10001 the server
+# cannot read them. That is not hypothetical: it builds cleanly and then dies with
+# `EACCES ... /app/dist/server/migrations/001_users.sql`, because `tsc` emits only
+# what it compiles and scripts/copy-assets.mjs copies the .sql files straight out of
+# the context, mode and all. `/app/package.json` is copied from the context too.
+#
+# So normalise exactly the runtime artifacts the unprivileged process reads:
+# world-readable and traversable, still root-owned, and writable by root only — which
+# is what keeps /app immutable for uid 10001 rather than merely readable. `X` grants
+# the execute bit only where one already exists (or to a directory), so nothing
+# becomes executable, and nothing outside these two known build outputs is touched.
+# node_modules is deliberately not listed: it is produced inside the image from the
+# registry, so its modes do not come from the build context at all.
+RUN chmod 0755 /entrypoint.sh && \
+    chmod -R u=rwX,go=rX /app/dist && \
+    chmod 0644 /app/package.json
 
 # The uid the server runs as. Created here so the name exists in /etc/passwd — the
 # ownership of /data is fixed at *runtime* by the entrypoint, because Railway's volume

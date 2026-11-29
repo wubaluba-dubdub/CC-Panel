@@ -133,6 +133,24 @@ else
   fail "/app/dist/server/index.js is missing"
 fi
 
+# ── The uid the entrypoint drops to can actually read this tree ───────────────
+#
+# `COPY` carries the build-context file modes into the image, and Git records only
+# "is executable" — so a checkout or archive extraction under a restrictive umask
+# (umask 077) puts tracked files on disk as 0600. Those modes land root-owned in the
+# image, the build succeeds, the container starts, and it dies with
+# `EACCES ... dist/server/migrations/001_users.sql` the moment it reads a migration.
+#
+# Every other check here runs as root and would pass on that image, which is exactly
+# why this one does not: the probe runs as the unprivileged uid instead.
+panel_unreadable="$(docker run --rm --user 10001:10001 --entrypoint sh "$IMAGE" -c \
+  'find /app \( -type f ! -perm -004 \) -o \( -type d ! -perm -001 \) 2>/dev/null | head -20')"
+if [ -z "$panel_unreadable" ]; then
+  pass "every file under /app is readable and every directory traversable by uid 10001"
+else
+  fail "unreadable by uid 10001 (build-context modes were copied through): $panel_unreadable"
+fi
+
 # ── The client bundle, new in M2.1 ────────────────────────────────────────────
 #
 # The failure this catches is the worst kind this milestone can produce: an image that
