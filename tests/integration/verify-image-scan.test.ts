@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -62,20 +63,42 @@ afterEach(() => {
 /**
  * A stand-in for the docker CLI. Every answer it gives is one the *script* interprets;
  * it holds none of the verifier's logic. `P29_STUB_MODE` decides only what the permission
- * scan is answered with, which is the variable under test.
+ * scan is answered with, and `P29_STUB_SENSITIVE` (a `<scan>=<response>` table) what each
+ * sensitive-path scan is answered with — both are the variables under test.
+ *
+ * Two command shapes reach a container here: the permission scan (recognised by the
+ * `--user 10001:10001` flag) and the sensitive-path scans (`PATH_SCAN`, recognised by the
+ * sentinel name it measures the shell's "not found" status with). Everything else is
+ * answered the way a good image would.
  */
 const STUB_DOCKER = `#!/bin/sh
 mode=\${P29_STUB_MODE:-ok}
 log=\${P29_STUB_LOG:?}
 scan=\${P29_STUB_SCAN:?}
+pathscan=\${P29_STUB_PATHSCAN:?}
+sens=\${P29_STUB_SENSITIVE:-}
 
 c=''
-prev=''
+p1=''
+p2=''
+p4=''
 is_scan=0
+state=0
+n=0
 for a in "$@"; do
-  if [ "$prev" = "-c" ]; then c=$a; fi
+  case "$state" in
+    0) if [ "$a" = "-c" ]; then state=1; fi ;;
+    1) c=$a; state=2 ;;
+    2)
+      # The positional arguments that follow \`-c <script>\`: \`scan <name> <limit>
+      # <operand>\` for a sensitive-path scan, \`scan /app\` for the permission scan.
+      n=$((n + 1))
+      if [ "$n" -eq 1 ]; then p1=$a; fi
+      if [ "$n" -eq 2 ]; then p2=$a; fi
+      if [ "$n" -eq 4 ]; then p4=$a; fi
+      ;;
+  esac
   if [ "$a" = "10001:10001" ]; then is_scan=1; fi
-  prev=$a
 done
 
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
@@ -90,6 +113,39 @@ if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
 fi
 
 if [ "$1" = "run" ]; then
+  # A docker invocation that never produced a container at all: no stdout, no
+  # status line, non-zero exit — for every check, not just the permission one.
+  if [ "$mode" = "docker-fail" ]; then exit 125; fi
+
+  case "$c" in
+    *p30-absent-sentinel*)
+      printf '%s\\n' "$c" > "$pathscan"
+      resp=clean
+      if [ -n "$sens" ] && [ -f "$sens" ]; then
+        # \`<scan>:<operand>\` first (so the five tool probes can be overridden one
+        # at a time), then \`<scan>\` for every scan of that kind.
+        line=$(grep "^$p2:$p4=" "$sens" 2>/dev/null | head -1)
+        if [ -z "$line" ]; then line=$(grep "^$p2=" "$sens" 2>/dev/null | head -1); fi
+        if [ -n "$line" ]; then resp=\${line#*=}; fi
+      fi
+      case "$resp" in
+        clean)      printf 'OK 0\\n'; exit 0 ;;
+        found:*)    printf 'OK 1\\n%s\\n' "\${resp#found:}"; exit 0 ;;
+        many:*)     n=\${resp#many:}; printf 'OK %s\\n' "$n"
+                    i=0; while [ "$i" -lt 20 ]; do printf '/app/found-%02d\\n' "$i"; i=$((i+1)); done
+                    exit 0 ;;
+        fail:*)     printf 'FAIL %s\\n' "\${resp#fail:}"; exit 1 ;;
+        silent)     exit 0 ;;
+        garbage)    printf 'not a status line\\n'; exit 0 ;;
+        ok-exit3)   printf 'OK 0\\n'; exit 3 ;;
+        zero-paths) printf 'OK 0\\n/app/leak.sql\\n'; exit 0 ;;
+        ok-nopaths) printf 'OK 1\\n'; exit 0 ;;
+        badcount)   printf 'OK abc\\n'; exit 0 ;;
+        *)          printf 'unknown sensitivity response: %s\\n' "$resp" >&2; exit 70 ;;
+      esac
+      ;;
+  esac
+
   if [ "$is_scan" -eq 1 ]; then
     printf 'scan\\n' >> "$log"
     printf '%s\\n' "$c" > "$scan"
@@ -126,6 +182,8 @@ interface Verifier {
   log: string;
   /** The exact `-c` string the script handed to the container for the permission scan. */
   scan: string;
+  /** The exact `-c` string the script handed to the container for a sensitive-path scan. */
+  pathscan: string;
 }
 
 /**
@@ -134,16 +192,29 @@ interface Verifier {
  * PATH is rebuilt rather than prefixed so a docker installed anywhere else cannot be
  * reached: the stub directory leads, and the resolved path is asserted before any run
  * is believed.
+ *
+ * `sensitive` is a `<scan>=<response>` table telling the stub how to answer each
+ * sensitive-path scan (default: every one of them ran clean). Every other scan is
+ * answered normally, so a failure recorded for one check is that check's own.
  */
-function runVerifier(mode: string): Verifier {
+function runVerifier(mode: string, sensitive: Record<string, string> = {}): Verifier {
   const docker = join(stubDir, 'docker');
   writeFileSync(docker, STUB_DOCKER);
   chmodSync(docker, 0o755);
 
-  const log = join(fixtures, `log-${mode}`);
-  const scan = join(fixtures, `scan-${mode}`);
+  const id =
+    `${mode}-${Object.entries(sensitive).map(([k, v]) => `${k}_${v}`).join('-') || 'plain'}-${runSeq++}`.replace(
+      /[^A-Za-z0-9._-]/g,
+      '_',
+    );
+  const log = join(fixtures, `log-${id}`);
+  const scan = join(fixtures, `scan-${id}`);
+  const pathscan = join(fixtures, `pathscan-${id}`);
+  const sensFile = join(fixtures, `sens-${id}`);
   writeFileSync(log, '');
   writeFileSync(scan, '');
+  writeFileSync(pathscan, '');
+  writeFileSync(sensFile, Object.entries(sensitive).map(([k, v]) => `${k}=${v}`).join('\n'));
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -151,6 +222,8 @@ function runVerifier(mode: string): Verifier {
     P29_STUB_MODE: mode,
     P29_STUB_LOG: log,
     P29_STUB_SCAN: scan,
+    P29_STUB_PATHSCAN: pathscan,
+    P29_STUB_SENSITIVE: sensFile,
   };
 
   const resolved = spawnSync('bash', ['-c', 'command -v docker'], { encoding: 'utf-8', env });
@@ -170,8 +243,12 @@ function runVerifier(mode: string): Verifier {
     all: `${run.stdout ?? ''}${run.stderr ?? ''}`,
     log: readFileSync(log, 'utf-8'),
     scan: readFileSync(scan, 'utf-8'),
+    pathscan: readFileSync(pathscan, 'utf-8'),
   };
 }
+
+/** Monotonic suffix so two runs with the same arguments never share a log file. */
+let runSeq = 0;
 
 const PERMISSION_PASS = 'every file under /app is readable and every directory traversable by uid 10001';
 
@@ -331,5 +408,482 @@ describe('the container-side scan, executed for real as /bin/sh', () => {
     expect(run.status).toBe(1);
     expect(run.stdout).toBe('FAIL could not create a temporary file for the scan\n');
     expect(run.stderr).toContain('mktemp');
+  });
+});
+
+// ── The sensitive-path scans P29 left open ────────────────────────────────────
+//
+// P29's report listed the whole-filesystem secret checks as still running the old
+// `find ... 2>/dev/null | head -N` shape, and the same shape turned out to cover the
+// entrypoint CR count, the source-map listing and the "deliberately absent" tool
+// probes: every check whose clean answer is *no output* read an operation that never
+// ran as an operation that found nothing.
+//
+// The two halves are the same split as above. The host half drives the real script
+// through the stub and answers each scan individually, so a failure recorded for one
+// check is provably that check's — the other scans are answered normally. The
+// container half executes the production `PATH_SCAN` snippet for real as /bin/sh
+// against task-owned fixtures.
+
+/** Clean-answer messages, one per affected check: all thirteen must be present on a good run. */
+const CLEAN_MESSAGES = [
+  'no .env anywhere in the image',
+  'no .localdata / .localdate path in the image',
+  'no panel.db baked into the image',
+  'no .git directory in /app',
+  'no test suite in the image',
+  '/entrypoint.sh contains no CR bytes',
+  'no source map in the client output',
+  'no compiler in the runtime stage',
+  'git is not installed',
+  'tmux is not installed',
+  'rg is not installed',
+  'jq is not installed',
+  'claude is not installed',
+];
+
+/** Lines the sensitive-path checks print, whichever way they went. */
+const sensitiveLines = (text: string): string[] =>
+  text
+    .replace(/\x1b\[[0-9]*m/g, '')
+    .split('\n')
+    .filter((l) =>
+      /no \.env anywhere|no \.localdata|no panel\.db|no \.git directory|no test suite|CR byte|no source map|no compiler|is not installed|a \.env file|a local data|a database file|\.git is in|test code is|source map shipped|compiler is present|is installed, but|did not run to completion/.test(
+        l,
+      ),
+    );
+
+describe('the sensitive-path checks, run end to end against a stub docker', () => {
+  it('records all thirteen as clean only when every scan reports it ran', () => {
+    const run = runVerifier('ok');
+
+    expect(run.status, run.all).toBe(0);
+    for (const message of CLEAN_MESSAGES) expect(run.stdout, run.all).toContain(message);
+    expect(run.stderr).not.toContain('did not run to completion');
+  });
+
+  it('fails the .env check on a matching finding while the other scans still pass', () => {
+    const run = runVerifier('ok', { env: 'found:/app/.env' });
+
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('a .env file is in the image: /app/.env');
+    // Not a scan failure, and not somebody else's failure either.
+    expect(run.all).not.toContain('the .env did not run to completion');
+    expect(run.stdout).toContain('no panel.db baked into the image');
+    expect(run.stdout).toContain('no .git directory in /app');
+    expect(run.stdout).toContain('no source map in the client output');
+  });
+
+  it('fails only the .env check when the .env scan itself cannot run', () => {
+    const run = runVerifier('ok', { env: 'fail:find exited 3' });
+
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('the .env scan did not run to completion: find exited 3');
+    // The scan error must never be reported as a finding, nor as a clean scan.
+    expect(run.all).not.toContain('a .env file is in the image');
+    expect(run.all).not.toContain('no .env anywhere in the image');
+    // Selective: every other scan was answered normally and still passed.
+    expect(run.stdout).toContain('no panel.db baked into the image');
+    expect(run.stdout).toContain('no .localdata / .localdate path in the image');
+    expect(run.stdout).toContain('no .git directory in /app');
+    expect(run.stdout).toContain('no test suite in the image');
+  });
+
+  it('fails every sensitive check when docker cannot run a container at all', () => {
+    const run = runVerifier('docker-fail');
+
+    expect(run.status).toBe(1);
+    for (const message of CLEAN_MESSAGES) {
+      expect(run.all, `clean message leaked: ${message}`).not.toContain(message);
+    }
+    const failures = sensitiveLines(run.stderr).filter((l) => !l.includes('/app permission scan'));
+    expect(failures).toHaveLength(13);
+    for (const line of failures) {
+      expect(line, line).toContain('did not run to completion: docker run produced no scan status (exit 125)');
+    }
+  });
+
+  it('rejects a status line it cannot believe', () => {
+    const run = runVerifier('ok', { db: 'garbage' });
+
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('the panel.db scan did not run to completion: unrecognisable scan status: not a status line');
+    expect(run.all).not.toContain('no panel.db baked into the image');
+  });
+
+  it('rejects an OK that disagrees with the container exit status', () => {
+    const run = runVerifier('ok', { db: 'ok-exit3' });
+
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('the panel.db scan did not run to completion: scan reported success but the container exited 3');
+    expect(run.all).not.toContain('no panel.db baked into the image');
+  });
+
+  it('rejects an empty scan output that docker reported as success', () => {
+    const run = runVerifier('ok', { db: 'silent' });
+
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('the panel.db scan did not run to completion: docker run produced no scan status (exit 0)');
+    expect(run.all).not.toContain('no panel.db baked into the image');
+  });
+
+  it('rejects a count the paths do not support, in both directions', () => {
+    const withPaths = runVerifier('ok', { db: 'zero-paths' });
+    expect(withPaths.status).toBe(1);
+    expect(withPaths.stderr).toContain('scan reported 0 offenders but also reported paths');
+    expect(withPaths.all).not.toContain('no panel.db baked into the image');
+
+    const withoutPaths = runVerifier('ok', { db: 'ok-nopaths' });
+    expect(withoutPaths.status).toBe(1);
+    expect(withoutPaths.stderr).toContain('scan reported 1 offenders but reported no paths');
+    expect(withoutPaths.all).not.toContain('no panel.db baked into the image');
+
+    const notANumber = runVerifier('ok', { db: 'badcount' });
+    expect(notANumber.status).toBe(1);
+    expect(notANumber.stderr).toContain("scan status carried a non-numeric offender count: 'abc'");
+    expect(notANumber.all).not.toContain('no panel.db baked into the image');
+  });
+
+  it('says how many matches there were when it can only show twenty', () => {
+    const run = runVerifier('ok', { db: 'many:25' });
+
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('a database file is in the image — 25 matches, first 20 shown:');
+    expect(run.stderr).not.toContain('did not run to completion');
+    // Exactly 20 paths travel with the count.
+    const paths = run.stderr
+      .replace(/\x1b\[[0-9]*m/g, '')
+      .split('\n')
+      .filter((l) => l.includes('/app/found-'));
+    expect(paths).toHaveLength(20);
+  });
+
+  it('treats a missing required root as a scan that did not run, not as nothing found', () => {
+    const run = runVerifier('ok', { git: 'fail:/app is not present in the image' });
+
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('the .git scan did not run to completion: /app is not present in the image');
+    expect(run.all).not.toContain('no .git directory in /app');
+    // The other scans, which do not need /app, are unaffected.
+    expect(run.stdout).toContain('no .env anywhere in the image');
+  });
+
+  it('handles the entrypoint CR-byte scan as a finding or as a failure, never as silence', () => {
+    const found = runVerifier('ok', { crbytes: 'found:/entrypoint.sh' });
+    expect(found.status).toBe(1);
+    expect(found.stderr).toContain("/entrypoint.sh contains 1 CR byte(s) — it will fail with 'no such file or directory'");
+
+    const broken = runVerifier('ok', { crbytes: 'fail:cannot read /entrypoint.sh' });
+    expect(broken.status).toBe(1);
+    expect(broken.stderr).toContain('the /entrypoint.sh CR-byte scan did not run to completion: cannot read /entrypoint.sh');
+    expect(broken.all).not.toContain('contains no CR bytes');
+  });
+
+  it('handles the source-map listing as a finding or as a failure', () => {
+    const found = runVerifier('ok', { sourcemap: 'found:/app/dist/client/assets/app.js.map' });
+    expect(found.status).toBe(1);
+    expect(found.stderr).toContain('a source map shipped in the image: /app/dist/client/assets/app.js.map');
+    expect(found.all).not.toContain('no source map in the client output');
+
+    const missing = runVerifier('ok', { sourcemap: 'fail:/app/dist/client/assets is not present in the image' });
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain('the source-map scan did not run to completion: /app/dist/client/assets is not present in the image');
+    expect(missing.all).not.toContain('no source map in the client output');
+  });
+
+  it('handles the tool and compiler presence probes as findings or as failures', () => {
+    const installed = runVerifier('ok', { 'tool:git': 'found:/usr/bin/git' });
+    expect(installed.status).toBe(1);
+    expect(installed.stderr).toContain('git is installed, but no phase before Phase 3 needs it: /usr/bin/git');
+    // The other four probes ran normally and still found nothing.
+    expect(installed.stdout).toContain('rg is not installed');
+    expect(installed.stdout).toContain('tmux is not installed');
+    expect(installed.stdout).toContain('jq is not installed');
+    expect(installed.stdout).toContain('claude is not installed');
+    expect(installed.stdout).toContain('no compiler in the runtime stage');
+
+    const compiler = runVerifier('ok', { compiler: 'found:/usr/bin/g++' });
+    expect(compiler.status).toBe(1);
+    expect(compiler.stderr).toContain('a C/C++ compiler is present in the runtime stage: /usr/bin/g++');
+    expect(compiler.stdout).toContain('git is not installed');
+
+    const brokenProbe = runVerifier('ok', { 'tool:git': 'fail:the presence probe exited 42' });
+    expect(brokenProbe.status).toBe(1);
+    expect(brokenProbe.stderr).toContain('the git presence scan did not run to completion: the presence probe exited 42');
+    expect(brokenProbe.all).not.toContain('git is not installed');
+    expect(brokenProbe.stdout).toContain('rg is not installed');
+  });
+});
+
+describe('the sensitive-path container scan, executed for real as /bin/sh', () => {
+  /** The snippet the script actually passed, captured from the stub during a clean run. */
+  function snippet(): string {
+    const captured = runVerifier('ok').pathscan;
+    expect(captured, 'the script never handed a sensitive-path scan to the container').toContain(
+      'p30-absent-sentinel',
+    );
+    expect(captured).toContain('-xdev');
+    return captured;
+  }
+
+  interface Run {
+    status: number | null;
+    stdout: string;
+    stderr: string;
+  }
+
+  /** Run the captured production snippet the way the container would: `sh -c <it> scan …`. */
+  function pathScan(
+    text: string,
+    name: string,
+    limit: number,
+    operand: string,
+    opts: { path?: string; tmp?: string; isolate?: boolean; extraEnv?: Record<string, string> } = {},
+  ): Run {
+    const env: NodeJS.ProcessEnv = { ...process.env, ...(opts.extraEnv ?? {}) };
+    // `isolate` makes opts.path the whole PATH, so a probe's answer cannot come
+    // from a compiler or tool the host happens to have installed.
+    if (opts.path) env.PATH = opts.isolate ? opts.path : `${opts.path}:${process.env.PATH ?? ''}`;
+    if (opts.tmp) env.TMPDIR = opts.tmp;
+    const run = spawnSync('/bin/sh', ['-c', text, 'scan', name, String(limit), operand], {
+      encoding: 'utf-8',
+      env,
+    });
+    return { status: run.status, stdout: run.stdout ?? '', stderr: run.stderr ?? '' };
+  }
+
+  const lines = (out: string): string[] => (out === '' ? [] : out.replace(/\n$/, '').split('\n'));
+
+  /**
+   * A `find` that rewrites the scan's leading root (`/` or `/app`) to a task-owned
+   * fixture before running the *real* find. The production expression, its device
+   * boundary and its exclusions are therefore executed unchanged — only the tree
+   * they walk is the test's — and setting P30_FIND_FAIL makes the scan itself fail.
+   */
+  function findShim(fail: boolean): string {
+    const realFind = spawnSync('bash', ['-c', 'command -v find'], { encoding: 'utf-8' }).stdout.trim();
+    expect(realFind).not.toBe('');
+    const dir = join(fixtures, `shim-${fail ? 'fail' : 'ok'}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'find'),
+      `#!/bin/sh
+if [ -n "\${P30_FIND_FAIL:-}" ]; then
+  printf 'find: injected scan failure\n' >&2
+  exit 3
+fi
+root=\${P30_FIND_ROOT:?}
+for a in "$@"; do
+  shift
+  case "$a" in
+    /|/app) set -- "$@" "$root" ;;
+    *)      set -- "$@" "$a" ;;
+  esac
+done
+exec ${realFind} "$@"
+`,
+    );
+    chmodSync(join(dir, 'find'), 0o755);
+    return dir;
+  }
+
+  it('reports a clean whole-filesystem scan as OK 0', () => {
+    const root = join(fixtures, 'clean-tree');
+    mkdirSync(join(root, 'dist'), { recursive: true });
+    writeFileSync(join(root, 'dist', 'server.sql'), 'select 1');
+    writeFileSync(join(root, '.env.example'), 'SAFE=1');
+
+    const run = pathScan(snippet(), 'env', 20, '/', {
+      path: findShim(false),
+      extraEnv: { P30_FIND_ROOT: root },
+    });
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toBe('OK 0\n');
+    expect(run.stderr).toBe('');
+  });
+
+  it('fails the .env check on a synthetic .env, and still excludes .env.example', () => {
+    const root = join(fixtures, 'leaky-tree');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, '.env'), 'SYNTHETIC=1');
+    writeFileSync(join(root, '.env.example'), 'SAFE=1');
+
+    const run = pathScan(snippet(), 'env', 20, '/', {
+      path: findShim(false),
+      extraEnv: { P30_FIND_ROOT: root },
+    });
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(lines(run.stdout)).toEqual(['OK 1', join(root, '.env')]);
+  });
+
+  it('completes a 25-match scan and shows only twenty paths', () => {
+    const root = join(fixtures, 'many-trees');
+    mkdirSync(root, { recursive: true });
+    for (let i = 1; i <= 25; i++) writeFileSync(join(root, `.env.${String(i).padStart(2, '0')}`), 'x=1');
+
+    const run = pathScan(snippet(), 'env', 20, '/', {
+      path: findShim(false),
+      extraEnv: { P30_FIND_ROOT: root },
+    });
+
+    expect(run.status, run.stderr).toBe(0);
+    const out = lines(run.stdout);
+    expect(out[0]).toBe('OK 25');
+    expect(out).toHaveLength(21); // status line + exactly 20 paths
+    expect(new Set(out.slice(1)).size).toBe(20);
+  });
+
+  it('reports a find that could not run as a failure, with its own reason', () => {
+    const root = join(fixtures, 'any-tree');
+    mkdirSync(root, { recursive: true });
+
+    const run = pathScan(snippet(), 'env', 20, '/', {
+      path: findShim(true),
+      extraEnv: { P30_FIND_ROOT: root, P30_FIND_FAIL: '1' },
+    });
+
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe('FAIL find exited 3\n');
+    expect(run.stderr).toContain('injected scan failure');
+  });
+
+  it.skipIf(existsSync('/app'))('treats a missing /app as a scan that did not run', () => {
+    const run = pathScan(snippet(), 'git', 5, '/app');
+
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe('FAIL /app is not present in the image\n');
+  });
+
+  it('treats a missing source-map directory as a scan that did not run, not an empty listing', () => {
+    const run = pathScan(snippet(), 'sourcemap', 20, join(fixtures, 'no-assets'));
+
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe(`FAIL ${join(fixtures, 'no-assets')} is not present in the image\n`);
+  });
+
+  it('reports a source-map-free assets directory as OK 0', () => {
+    const dir = join(fixtures, 'assets-clean');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'index-abc123.js'), 'x');
+    writeFileSync(join(dir, 'index-abc123.css'), 'x');
+
+    const run = pathScan(snippet(), 'sourcemap', 20, dir);
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toBe('OK 0\n');
+  });
+
+  it('finds .map files without picking up hidden names, as the old glob did not', () => {
+    const dir = join(fixtures, 'assets-maps');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'index-abc.js.map'), '{}');
+    writeFileSync(join(dir, 'index-abc.css.map'), '{}');
+    writeFileSync(join(dir, 'vendor.js.map'), '{}');
+    writeFileSync(join(dir, '.hidden.js.map'), '{}'); // `*` does not match a leading dot
+
+    const run = pathScan(snippet(), 'sourcemap', 20, dir);
+
+    expect(run.status, run.stderr).toBe(0);
+    const out = lines(run.stdout);
+    expect(out[0]).toBe('OK 3');
+    expect(out).toHaveLength(4);
+    expect(out).not.toContain(join(dir, '.hidden.js.map'));
+  });
+
+  it('truncates a 25-map listing at twenty paths without losing the count', () => {
+    const dir = join(fixtures, 'assets-many-maps');
+    mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 25; i++) writeFileSync(join(dir, `chunk-${String(i).padStart(2, '0')}.js.map`), '{}');
+
+    const run = pathScan(snippet(), 'sourcemap', 20, dir);
+
+    expect(run.status, run.stderr).toBe(0);
+    const out = lines(run.stdout);
+    expect(out[0]).toBe('OK 25');
+    expect(out).toHaveLength(21);
+  });
+
+  it('counts CR bytes only when the entrypoint could actually be read', () => {
+    const lf = join(fixtures, 'entrypoint-lf.sh');
+    writeFileSync(lf, '#!/bin/sh\nset -e\nexit 0\n');
+    const crlf = join(fixtures, 'entrypoint-crlf.sh');
+    writeFileSync(crlf, '#!/bin/sh\r\nset -e\r\nexit 0\r\n');
+
+    const clean = pathScan(snippet(), 'crbytes', 1, lf);
+    expect(clean.status, clean.stderr).toBe(0);
+    expect(clean.stdout).toBe('OK 0\n');
+
+    const dirty = pathScan(snippet(), 'crbytes', 1, crlf);
+    expect(dirty.status, dirty.stderr).toBe(0);
+    expect(lines(dirty.stdout)).toEqual(['OK 3', crlf]);
+
+    const missing = pathScan(snippet(), 'crbytes', 1, join(fixtures, 'absent-entrypoint.sh'));
+    expect(missing.status).toBe(1);
+    expect(missing.stdout).toBe(`FAIL cannot read ${join(fixtures, 'absent-entrypoint.sh')}\n`);
+    expect(missing.stderr).toContain('No such file');
+  });
+
+  it('separates a tool that is absent from a probe that could not run', () => {
+    const bin = join(fixtures, 'bin-present');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'p30-fake-tool'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(bin, 'p30-fake-tool'), 0o755);
+
+    const absent = pathScan(snippet(), 'tool', 5, 'p30-tool-that-does-not-exist', { path: bin });
+    expect(absent.status, absent.stderr).toBe(0);
+    expect(absent.stdout).toBe('OK 0\n');
+
+    const present = pathScan(snippet(), 'tool', 5, 'p30-fake-tool', { path: bin });
+    expect(present.status, present.stderr).toBe(0);
+    expect(lines(present.stdout)).toEqual(['OK 1', join(bin, 'p30-fake-tool')]);
+  });
+
+  it('separates an absent compiler from one that is there', () => {
+    // The scan measures `command -v` against PATH, so the "absent" half needs a PATH
+    // with the scan's own utilities but no compiler — a host that happens to have g++
+    // installed would otherwise make the clean answer untestable.
+    const bin = join(fixtures, 'bin-compiler');
+    mkdirSync(bin, { recursive: true });
+    for (const tool of ['mktemp', 'rm', 'find', 'tr', 'wc', 'head']) {
+      const real = spawnSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf-8' }).stdout.trim();
+      expect(real, tool).not.toBe('');
+      symlinkSync(real, join(bin, tool));
+    }
+
+    const absent = pathScan(snippet(), 'compiler', 5, '', { path: bin, isolate: true });
+    expect(absent.status).toBe(0);
+    expect(absent.stderr, 'a utility the scan needs is missing from the isolated PATH').toBe('');
+    expect(absent.stdout).toBe('OK 0\n');
+
+    writeFileSync(join(bin, 'g++'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(bin, 'g++'), 0o755);
+
+    const present = pathScan(snippet(), 'compiler', 5, '', { path: bin, isolate: true });
+    expect(present.status, present.stderr).toBe(0);
+    expect(lines(present.stdout)).toEqual(['OK 1', join(bin, 'g++')]);
+  });
+
+  it('fails when no temporary file can be created, instead of scanning nothing', () => {
+    const dir = join(fixtures, 'assets-for-tmp');
+    mkdirSync(dir, { recursive: true });
+
+    const run = pathScan(snippet(), 'sourcemap', 20, dir, { tmp: join(fixtures, 'no-such-tmpdir') });
+
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe('FAIL could not create a temporary file for the scan\n');
+    expect(run.stderr).toContain('mktemp');
+  });
+
+  it('leaves no temporary file behind after a scan', () => {
+    const dir = join(fixtures, 'assets-tmpcheck');
+    mkdirSync(dir, { recursive: true });
+    const tmp = join(fixtures, 'tmp-scan');
+    mkdirSync(tmp, { recursive: true });
+
+    pathScan(snippet(), 'sourcemap', 20, dir, { tmp });
+
+    expect(readdirSync(tmp)).toEqual([]);
   });
 });

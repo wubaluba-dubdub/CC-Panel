@@ -36,48 +36,286 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || {
   exit 2
 }
 
+# ── Sensitive paths, scanned so that a scan which could not run cannot pass ───
+#
+# Every check in this section answers "is <forbidden thing> in the image?", and
+# every one of them used to be written as `find ... 2>/dev/null | head -N` whose
+# empty stdout was read as "nothing is there". A pipeline reports its *last*
+# command's status, so a `find` that could not run at all — no /app, no permission
+# to descend, no container — produced nothing, head exited 0, and the absence of
+# evidence was recorded as evidence of absence. P29 fixed that for the /app
+# permission scan; this is the same fix for the scans P29 listed as still open.
+#
+# So each scan answers with a status line the host must read before it believes
+# anything, and the three outcomes stay distinct: the scan ran and found nothing,
+# the scan ran and found matches, the scan did not run. A missing, unparsable or
+# contradictory status line is the third case, never the first.
+#
+# The container half, handed to `sh -c` inside the image (POSIX sh — the image's
+# /bin/sh is dash). stdout carries exactly one status line first:
+#
+#   OK <total>   the scan completed; up to <limit> matched paths follow it
+#   FAIL <why>   the scan itself failed; nothing after it is a verdict
+#
+# `find` writes into a container-owned temp file rather than into a pipe, which is
+# what makes its own exit status readable (a `find | head` pipeline would report
+# head's) and what stops `head` from cutting find off with SIGPIPE after <limit>
+# lines — the truncation happens after find has finished, on the file. stderr is
+# deliberately not discarded: the reason a scan failed is the message find printed.
+#
+# `scan <name> <limit> <operand>` — one case per check, each carrying that check's
+# original root, expression, exclusions and device boundary verbatim.
+PATH_SCAN=$(cat <<'SCAN'
+set -u
+name=${1:-}
+limit=${2:-20}
+operand=${3:-}
+rc=0
+total=''
+
+# Which status this shell uses for "not on PATH" — dash answers 127 and bash 1,
+# so it is measured here rather than assumed: guessing either way would turn an
+# absence into a failure or a failed probe into an absence. The sentinel name
+# cannot be on any PATH.
+command -v p30-absent-sentinel >/dev/null 2>&1
+not_found=$?
+
+if ! tmp=$(mktemp); then
+  printf 'FAIL could not create a temporary file for the scan\n'
+  exit 1
+fi
+trap 'rm -f "$tmp"' 0 1 2 3 15
+
+# A rooted scan: the root has to be there, and find has to finish. "The root is
+# missing" and "find could not descend" are both failures to scan, never an empty
+# result — /app and /entrypoint.sh are required, not optional finds.
+rooted() {
+  r=$1; shift
+  if [ ! -e "$r" ]; then
+    printf 'FAIL %s is not present in the image\n' "$r"
+    exit 1
+  fi
+  find "$r" "$@" > "$tmp"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'FAIL find exited %s\n' "$rc"
+    exit 1
+  fi
+}
+
+case "$name" in
+  env)
+    rooted / -xdev -name '.env' -o -xdev -name '.env.*' ! -name '.env.example'
+    ;;
+  localdata)
+    rooted / -xdev \( -name '.localdata' -o -name '.localdate' \)
+    ;;
+  db)
+    rooted / -xdev -name 'panel.db*'
+    ;;
+  git)
+    rooted /app -maxdepth 2 -name '.git'
+    ;;
+  tests)
+    rooted /app -maxdepth 2 -name 'tests' -o -maxdepth 2 -name '*.test.js'
+    ;;
+  sourcemap)
+    # The same selection `ls <dir>/*.map` made: entries directly in <dir> whose
+    # name ends in `.map`, with a leading dot not matched — which is why the
+    # glob's own test is used rather than a `-name '*.map'`. An unmatched glob
+    # stays literal and matches nothing, so the directory is checked first: a
+    # missing required root is a scan that did not run, not an empty listing.
+    if [ ! -d "$operand" ]; then
+      printf 'FAIL %s is not present in the image\n' "$operand"
+      exit 1
+    fi
+    for f in "$operand"/*.map; do
+      if [ -e "$f" ] || [ -L "$f" ]; then
+        printf '%s\n' "$f"
+      fi
+    done > "$tmp"
+    ;;
+  crbytes)
+    # `$( )` reports tr's own status, which the old `tr | wc -c` pipeline could
+    # not: a missing or unreadable entrypoint made tr fail, wc counted the empty
+    # input as 0, and "0 CR bytes" was recorded as a clean read.
+    if ! cr=$(tr -cd '\r' < "$operand"); then
+      printf 'FAIL cannot read %s\n' "$operand"
+      exit 1
+    fi
+    total=$(printf '%s' "$cr" | wc -c | tr -d '[:space:]')
+    if [ "$total" -gt 0 ]; then
+      printf '%s\n' "$operand" > "$tmp"
+    fi
+    ;;
+  tool)
+    command -v "$operand" > "$tmp"
+    rc=$?
+    ;;
+  compiler)
+    command -v g++ > "$tmp" || command -v cc > "$tmp"
+    rc=$?
+    ;;
+  *)
+    printf 'FAIL unknown scan %s\n' "$name"
+    exit 1
+    ;;
+esac
+
+# `tool` and `compiler` are absence checks: they are the two scans whose clean
+# answer is a non-zero exit. `not_found` is that shell's own "not on PATH"
+# status; anything else means the probe itself failed, which is not an absence.
+case "$name" in
+  tool|compiler)
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne "$not_found" ]; then
+      printf 'FAIL the presence probe exited %s\n' "$rc"
+      exit 1
+    fi
+    ;;
+esac
+
+if [ -z "$total" ]; then
+  total=$(wc -l < "$tmp" | tr -d '[:space:]')
+fi
+printf 'OK %s\n' "$total"
+head -n "$limit" "$tmp"
+exit 0
+SCAN
+)
+
+# The shared host half of a container scan: 0 = ran clean, 1 = ran and found
+# matches, 2 = did not run. Takes the container's stdout and its exit status and
+# sets scan_total, scan_paths and scan_error.
+#
+# This is P29's permission-scan parsing, moved out unchanged — same messages, same
+# outcomes — so the permission check and the sensitive-path checks cannot drift
+# apart: an empty answer, a `FAIL` status line, a status line that cannot be
+# believed, an `OK` that disagrees with the container's own exit status, and a
+# count that the paths do not support are all "did not run", never "ran clean".
+parse_scan_status() {
+  scan_total=''
+  scan_paths=''
+  scan_error=''
+
+  local out=$1 rc=$2 line rest
+
+  if [ -z "$out" ]; then
+    scan_error="docker run produced no scan status (exit $rc)"
+    return 2
+  fi
+
+  line=${out%%$'\n'*}
+  if [ "$line" = "$out" ]; then
+    rest=''
+  else
+    rest=${out#*$'\n'}
+  fi
+
+  case "$line" in
+    FAIL\ *)
+      scan_error=${line#FAIL }
+      return 2
+      ;;
+    OK\ *) ;;
+    *)
+      scan_error="unrecognisable scan status: $line"
+      return 2
+      ;;
+  esac
+
+  if [ "$rc" -ne 0 ]; then
+    scan_error="scan reported success but the container exited $rc"
+    return 2
+  fi
+
+  scan_total=${line#OK }
+  case "$scan_total" in
+    ''|*[!0-9]*)
+      scan_error="scan status carried a non-numeric offender count: '$scan_total'"
+      return 2
+      ;;
+  esac
+
+  if [ "$scan_total" -eq 0 ]; then
+    if [ -n "$rest" ]; then
+      scan_error="scan reported 0 offenders but also reported paths"
+      return 2
+    fi
+    return 0
+  fi
+
+  if [ -z "$rest" ]; then
+    scan_error="scan reported $scan_total offenders but reported no paths"
+    return 2
+  fi
+
+  scan_paths=$rest
+  return 1
+}
+
+# Run one sensitive-path scan as root, the way every other check here runs, and
+# hand back parse_scan_status's verdict.   $1 name   $2 limit   $3 operand
+file_scan() {
+  local out='' rc=0
+  out="$(docker run --rm --entrypoint sh "$IMAGE" -c "$PATH_SCAN" scan "$1" "$2" "$3")" || rc=$?
+  parse_scan_status "$out" "$rc"
+}
+
+# Record one sensitive-path check's outcome.
+#   $1 name   $2 limit   $3 operand   $4 clean message
+#   $5 finding message (paths are appended)   $6 scan label for the error line
+sensitive_scan() {
+  local name=$1 limit=$2 operand=$3 clean=$4 found=$5 label=$6 status=0
+  file_scan "$name" "$limit" "$operand" || status=$?
+  case "$status" in
+    0)
+      pass "$clean"
+      ;;
+    1)
+      if [ "$scan_total" -gt "$limit" ]; then
+        fail "$found — $scan_total matches, first $limit shown: $scan_paths"
+      else
+        fail "$found: $scan_paths"
+      fi
+      ;;
+    *)
+      fail "the $label did not run to completion: $scan_error"
+      ;;
+  esac
+}
+
 # ── Nothing secret came along for the ride ────────────────────────────────────
 #
 # `find` over the whole filesystem, not a spot check of /app: a stray COPY, or a
 # .dockerignore pattern that quietly stopped matching, can land these anywhere.
 printf 'Secrets and local state\n'
 
-leaked_env="$(in_image "find / -xdev -name '.env' -o -xdev -name '.env.*' ! -name '.env.example' 2>/dev/null | head -20")"
-if [ -z "$leaked_env" ]; then
-  pass "no .env anywhere in the image"
-else
-  fail "a .env file is in the image: $leaked_env"
-fi
+sensitive_scan env 20 / \
+  "no .env anywhere in the image" \
+  "a .env file is in the image" \
+  ".env scan"
 
-leaked_localdata="$(in_image "find / -xdev \( -name '.localdata' -o -name '.localdate' \) 2>/dev/null | head -20")"
-if [ -z "$leaked_localdata" ]; then
-  pass "no .localdata / .localdate path in the image"
-else
-  fail "a local data directory is in the image: $leaked_localdata"
-fi
+sensitive_scan localdata 20 / \
+  "no .localdata / .localdate path in the image" \
+  "a local data directory is in the image" \
+  "local-data scan"
 
-leaked_db="$(in_image "find / -xdev -name 'panel.db*' 2>/dev/null | head -20")"
-if [ -z "$leaked_db" ]; then
-  pass "no panel.db baked into the image"
-else
-  fail "a database file is in the image: $leaked_db"
-fi
+sensitive_scan db 20 / \
+  "no panel.db baked into the image" \
+  "a database file is in the image" \
+  "panel.db scan"
 
 # The git history is the largest and worst of these: it carries every earlier version
 # of every file, so a secret committed once and removed later is still in there.
-leaked_git="$(in_image "find /app -maxdepth 2 -name '.git' 2>/dev/null | head -5")"
-if [ -z "$leaked_git" ]; then
-  pass "no .git directory in /app"
-else
-  fail ".git is in the image: $leaked_git"
-fi
+sensitive_scan git 5 /app \
+  "no .git directory in /app" \
+  ".git is in the image" \
+  ".git scan"
 
-leaked_tests="$(in_image "find /app -maxdepth 2 -name 'tests' -o -maxdepth 2 -name '*.test.js' 2>/dev/null | head -5")"
-if [ -z "$leaked_tests" ]; then
-  pass "no test suite in the image"
-else
-  fail "test code is in the image: $leaked_tests"
-fi
+sensitive_scan tests 5 /app \
+  "no test suite in the image" \
+  "test code is in the image" \
+  "test-code scan"
 
 # ── The entrypoint is executable, and is LF ───────────────────────────────────
 #
@@ -86,12 +324,19 @@ fi
 # pins the endings; this is the check that the pin held all the way into the image.
 printf '\nEntrypoint\n'
 
-cr_count="$(in_image "tr -cd '\\r' < /entrypoint.sh | wc -c")"
-if [ "$cr_count" = "0" ]; then
-  pass "/entrypoint.sh contains no CR bytes"
-else
-  fail "/entrypoint.sh contains $cr_count CR byte(s) — it will fail with 'no such file or directory'"
-fi
+cr_status=0
+file_scan crbytes 1 /entrypoint.sh || cr_status=$?
+case "$cr_status" in
+  0)
+    pass "/entrypoint.sh contains no CR bytes"
+    ;;
+  1)
+    fail "/entrypoint.sh contains $scan_total CR byte(s) — it will fail with 'no such file or directory'"
+    ;;
+  *)
+    fail "the /entrypoint.sh CR-byte scan did not run to completion: $scan_error"
+    ;;
+esac
 
 if in_image "test -x /entrypoint.sh"; then
   pass "/entrypoint.sh is executable"
@@ -199,66 +444,13 @@ SCAN
 # The host half: 0 = ran clean, 1 = ran and found offenders, 2 = did not run.
 # Exit status 2 covers a docker invocation that never produced a status line, a
 # container that died mid-scan, and a status line this script cannot believe.
+# The verdict comes from the shared parse_scan_status above, so this check and
+# the sensitive-path checks interpret a container answer the same way.
 permission_scan() {
-  permission_paths=''
-  permission_error=''
-
-  scan_rc=0
-  scan_out="$(docker run --rm --user 10001:10001 --entrypoint sh "$IMAGE" -c \
-    "$PERMISSION_SCAN" scan /app)" || scan_rc=$?
-
-  if [ -z "$scan_out" ]; then
-    permission_error="docker run produced no scan status (exit $scan_rc)"
-    return 2
-  fi
-
-  scan_line=${scan_out%%$'\n'*}
-  if [ "$scan_line" = "$scan_out" ]; then
-    scan_paths=''
-  else
-    scan_paths=${scan_out#*$'\n'}
-  fi
-
-  case "$scan_line" in
-    FAIL\ *)
-      permission_error=${scan_line#FAIL }
-      return 2
-      ;;
-    OK\ *) ;;
-    *)
-      permission_error="unrecognisable scan status: $scan_line"
-      return 2
-      ;;
-  esac
-
-  if [ "$scan_rc" -ne 0 ]; then
-    permission_error="scan reported success but the container exited $scan_rc"
-    return 2
-  fi
-
-  permission_total=${scan_line#OK }
-  case "$permission_total" in
-    ''|*[!0-9]*)
-      permission_error="scan status carried a non-numeric offender count: '$permission_total'"
-      return 2
-      ;;
-  esac
-
-  if [ "$permission_total" -eq 0 ]; then
-    if [ -n "$scan_paths" ]; then
-      permission_error="scan reported 0 offenders but also reported paths"
-      return 2
-    fi
-    return 0
-  fi
-
-  if [ -z "$scan_paths" ]; then
-    permission_error="scan reported $permission_total offenders but reported no paths"
-    return 2
-  fi
-
-  permission_paths=$scan_paths
-  return 1
+  local out='' rc=0
+  out="$(docker run --rm --user 10001:10001 --entrypoint sh "$IMAGE" -c \
+    "$PERMISSION_SCAN" scan /app)" || rc=$?
+  parse_scan_status "$out" "$rc"
 }
 
 # The status is captured through `||` rather than read straight after the call: the
@@ -271,14 +463,14 @@ case "$scan_status" in
     pass "every file under /app is readable and every directory traversable by uid 10001"
     ;;
   1)
-    if [ "$permission_total" -gt 20 ]; then
-      fail "unreadable by uid 10001 (build-context modes were copied through): $permission_total offenders, first 20 shown: $permission_paths"
+    if [ "$scan_total" -gt 20 ]; then
+      fail "unreadable by uid 10001 (build-context modes were copied through): $scan_total offenders, first 20 shown: $scan_paths"
     else
-      fail "unreadable by uid 10001 (build-context modes were copied through): $permission_total offender(s): $permission_paths"
+      fail "unreadable by uid 10001 (build-context modes were copied through): $scan_total offender(s): $scan_paths"
     fi
     ;;
   *)
-    fail "the /app permission scan did not run to completion: $permission_error"
+    fail "the /app permission scan did not run to completion: $scan_error"
     ;;
 esac
 
@@ -331,11 +523,10 @@ fi
 
 # No source map: it is a second copy of the client source in an image that also holds
 # PANEL_MASTER_KEY, and nothing debugs this in production.
-if in_image "ls /app/dist/client/assets/*.map >/dev/null 2>&1"; then
-  fail "a source map shipped in the image"
-else
-  pass "no source map in the client output"
-fi
+sensitive_scan sourcemap 20 /app/dist/client/assets \
+  "no source map in the client output" \
+  "a source map shipped in the image" \
+  "source-map scan"
 
 if in_image "test -f /app/node_modules/better-sqlite3/build/Release/better_sqlite3.node"; then
   pass "the better-sqlite3 native binary was carried forward by the prune"
@@ -345,21 +536,19 @@ fi
 
 # The compiler must not be. It is the largest thing the builder installs and a
 # toolchain inside a container that will later execute agent processes is a liability.
-if in_image "command -v g++ >/dev/null 2>&1 || command -v cc >/dev/null 2>&1"; then
-  fail "a C/C++ compiler is present in the runtime stage"
-else
-  pass "no compiler in the runtime stage"
-fi
+sensitive_scan compiler 5 "" \
+  "no compiler in the runtime stage" \
+  "a C/C++ compiler is present in the runtime stage" \
+  "compiler-presence scan"
 
 # Phase 3 and Phase 5 tools are deliberately absent. If one of these starts passing it
 # means someone added it early — which is a decision, and should be a visible one.
 printf '\nDeliberately absent until Phase 3 / Phase 5\n'
 for tool in git tmux rg jq claude; do
-  if in_image "command -v $tool >/dev/null 2>&1"; then
-    fail "$tool is installed, but no phase before Phase 3 needs it"
-  else
-    pass "$tool is not installed"
-  fi
+  sensitive_scan tool 5 "$tool" \
+    "$tool is not installed" \
+    "$tool is installed, but no phase before Phase 3 needs it" \
+    "$tool presence scan"
 done
 
 # ── Declared configuration ────────────────────────────────────────────────────
