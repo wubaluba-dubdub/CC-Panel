@@ -311,9 +311,17 @@ describe('the permission check, run end to end against a stub docker', () => {
 
 describe('the container-side scan, executed for real as /bin/sh', () => {
   /** Run the captured production snippet against `root`, as the image would. */
-  function scan(snippet: string, root: string, tmp?: string): { status: number | null; stdout: string; stderr: string } {
-    const env: NodeJS.ProcessEnv = { ...process.env };
+  function scan(
+    snippet: string,
+    root: string,
+    tmp?: string,
+    opts: { path?: string; extraEnv?: Record<string, string> } = {},
+  ): { status: number | null; stdout: string; stderr: string } {
+    const env: NodeJS.ProcessEnv = { ...process.env, ...(opts.extraEnv ?? {}) };
     if (tmp !== undefined) env.TMPDIR = tmp;
+    // Prepended rather than isolated, so everything the scan needs except the
+    // one shimmed utility still resolves to the real thing.
+    if (opts.path) env.PATH = `${opts.path}:${process.env.PATH ?? ''}`;
     const run = spawnSync('/bin/sh', ['-c', snippet, 'scan', root], { encoding: 'utf-8', env });
     return { status: run.status, stdout: run.stdout ?? '', stderr: run.stderr ?? '' };
   }
@@ -509,6 +517,23 @@ describe('the sensitive-path checks, run end to end against a stub docker', () =
     expect(run.status).toBe(1);
     expect(run.stderr).toContain('the panel.db scan did not run to completion: unrecognisable scan status: not a status line');
     expect(run.all).not.toContain('no panel.db baked into the image');
+  });
+
+  it('records a container-side processing failure as a scan error, never as a clean scan', () => {
+    // The other end of the wiring: what the *real host parser* makes of the FAIL
+    // line the container now answers with when a post-find command fails. The
+    // verdict has to reach the operator as "did not run", and the clean message
+    // for that check must not appear anywhere in the output.
+    const run = runVerifier('ok', { sourcemap: 'fail:head exited 9 while listing matches' });
+
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain(
+      'the source-map scan did not run to completion: head exited 9 while listing matches',
+    );
+    expect(run.all).not.toContain('no source map in the client output');
+    // Selective: the other twelve sensitive checks were answered normally.
+    expect(run.stdout).toContain('no .env anywhere in the image');
+    expect(run.stdout).toContain('no panel.db baked into the image');
   });
 
   it('rejects an OK that disagrees with the container exit status', () => {
@@ -885,5 +910,279 @@ exec ${realFind} "$@"
     pathScan(snippet(), 'sourcemap', 20, dir, { tmp });
 
     expect(readdirSync(tmp)).toEqual([]);
+  });
+});
+
+// ── P31: the processing commands *after* find ────────────────────────────────
+//
+// P30 made `find`'s own exit status readable, but everything the scan then did
+// with find's output was still executed for its output alone. Two failures were
+// demonstrated against the exact P30 snippet on an empty synthetic source-map
+// directory, and the host parser recorded both as a clean scan:
+//
+//   • a `head` that exits 9, everything else normal → stdout `OK 0`, exit 0
+//   • a `wc` that prints `0` and exits 9            → stdout `OK 0`, exit 0
+//
+// The first ran after the `OK` line with its status discarded; the second was
+// swallowed by `$( wc -l < file | tr -d ... )`, and a command substitution
+// reports only its *last* command's status. Neither is a claim that any real
+// image contains a secret: these are injected failures in a shim, and each test
+// proves the shim ran before asserting what the scan made of it.
+//
+// The controls carry as much weight as the failures. The same scan with no shim,
+// and the same scan with a shim that behaves, both have to stay clean — or a
+// broken harness would satisfy these assertions for the wrong reason — and the
+// genuine finding and more-than-the-limit cases have to stay findings, or the
+// fix could have bought its "cannot read as clean" by reading everything as a
+// failure.
+describe('the processing commands after find, executed for real as /bin/sh', () => {
+  let shimSeq = 0;
+
+  /**
+   * A directory holding exactly one replacement utility. The shim appends a line
+   * to `marker` before doing anything else, so "the shim ran" is evidence rather
+   * than an assumption. The directory is *prepended* to PATH rather than used in
+   * isolation, so every other command the scan needs still resolves to the real
+   * thing — a failure recorded here is the shim's and nothing else's.
+   */
+  function shim(utility: string, body: string): { dir: string; marker: string } {
+    const id = `p31-${utility}-${shimSeq++}`;
+    const dir = join(fixtures, id);
+    const marker = join(fixtures, `marker-${id}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(marker, '');
+    writeFileSync(join(dir, utility), `#!/bin/sh\nprintf 'ran\\n' >> "$P31_MARKER"\n${body}`);
+    chmodSync(join(dir, utility), 0o755);
+    return { dir, marker };
+  }
+
+  /** How many times the shim actually executed. */
+  const ran = (marker: string): number =>
+    readFileSync(marker, 'utf-8')
+      .split('\n')
+      .filter((line) => line !== '').length;
+
+  const lines = (out: string): string[] => (out === '' ? [] : out.replace(/\n$/, '').split('\n'));
+
+  /** A task-owned TMPDIR, so the scan's own temp file lands somewhere we own and can inspect. */
+  function ownedTmp(id: string): string {
+    const tmp = join(fixtures, `p31-tmp-${id}`);
+    mkdirSync(tmp, { recursive: true });
+    return tmp;
+  }
+
+  /** The snippet the script actually passed, captured from the stub during a clean run. */
+  function pathSnippet(): string {
+    const captured = runVerifier('ok').pathscan;
+    expect(captured, 'the script never handed a sensitive-path scan to the container').toContain(
+      'p30-absent-sentinel',
+    );
+    return captured;
+  }
+
+  function permissionSnippet(): string {
+    const captured = runVerifier('ok').scan;
+    expect(captured, 'the script never handed a permission scan to the container').toContain('-perm -004');
+    return captured;
+  }
+
+  /** Run a captured snippet the way the container would: `sh -c <it> scan <args…>`. */
+  function runSnippet(
+    text: string,
+    args: string[],
+    opts: { path?: string; tmp?: string; extraEnv?: Record<string, string> } = {},
+  ): { status: number | null; stdout: string; stderr: string } {
+    const env: NodeJS.ProcessEnv = { ...process.env, ...(opts.extraEnv ?? {}) };
+    if (opts.tmp) env.TMPDIR = opts.tmp;
+    if (opts.path) env.PATH = `${opts.path}:${process.env.PATH ?? ''}`;
+    const run = spawnSync('/bin/sh', ['-c', text, 'scan', ...args], { encoding: 'utf-8', env });
+    return { status: run.status, stdout: run.stdout ?? '', stderr: run.stderr ?? '' };
+  }
+
+  describe('the source-map scan — the scan both defects were demonstrated against', () => {
+    /** An empty synthetic assets directory: a genuine clean answer for this scan. */
+    function emptyAssets(): string {
+      const dir = join(fixtures, 'p31-empty-assets');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'index-abc123.js'), 'x'); // not a `.map`: the glob finds nothing
+      return dir;
+    }
+
+    it('control: with no shim the same scan is genuinely clean', () => {
+      const tmp = ownedTmp('assets-clean');
+      const run = runSnippet(pathSnippet(), ['sourcemap', '20', emptyAssets()], { tmp });
+
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout).toBe('OK 0\n');
+      expect(readdirSync(tmp)).toEqual([]);
+    });
+
+    it('control: a head that behaves still reports the empty listing as clean', () => {
+      // The identical harness with a faithful shim. Without this, an extra
+      // directory on PATH — or a shim that breaks something else the scan
+      // needs — would produce the same FAIL and the test would still pass.
+      const realHead = spawnSync('bash', ['-c', 'command -v head'], { encoding: 'utf-8' }).stdout.trim();
+      expect(realHead, 'no head to delegate to').not.toBe('');
+      const { dir, marker } = shim('head', `exec ${realHead} "$@"\n`);
+      const tmp = ownedTmp('assets-faithful-head');
+      const run = runSnippet(pathSnippet(), ['sourcemap', '20', emptyAssets()], {
+        path: dir,
+        tmp,
+        extraEnv: { P31_MARKER: marker },
+      });
+
+      expect(ran(marker)).toBe(1);
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout).toBe('OK 0\n');
+    });
+
+    it('defect 1: a head that exits 9 is a scan error, not the clean scan P30 reported', () => {
+      const { dir, marker } = shim('head', "printf 'p31: injected head failure\\n' >&2\nexit 9\n");
+      const tmp = ownedTmp('assets-head-fail');
+      const run = runSnippet(pathSnippet(), ['sourcemap', '20', emptyAssets()], {
+        path: dir,
+        tmp,
+        extraEnv: { P31_MARKER: marker },
+      });
+
+      expect(ran(marker), 'the shim never ran, so this proves nothing about it').toBe(1);
+      expect(run.status, `${run.stdout}${run.stderr}`).toBe(1);
+      expect(run.stdout).toBe('FAIL head exited 9 while listing matches\n');
+      expect(run.stderr).toContain('injected head failure');
+      // No verdict of any kind is printed: `OK` must never appear.
+      expect(run.stdout).not.toContain('OK ');
+      expect(readdirSync(tmp)).toEqual([]);
+    });
+
+    it('defect 2: a wc that prints 0 and exits 9 is a scan error, not a count of zero', () => {
+      const { dir, marker } = shim('wc', "printf '0\\n'\nexit 9\n");
+      const tmp = ownedTmp('assets-wc-fail');
+      const run = runSnippet(pathSnippet(), ['sourcemap', '20', emptyAssets()], {
+        path: dir,
+        tmp,
+        extraEnv: { P31_MARKER: marker },
+      });
+
+      expect(ran(marker), 'the shim never ran, so this proves nothing about it').toBe(1);
+      expect(run.status, `${run.stdout}${run.stderr}`).toBe(1);
+      expect(run.stdout).toBe('FAIL wc exited 9 while counting matches\n');
+      expect(run.stdout).not.toContain('OK ');
+      expect(readdirSync(tmp)).toEqual([]);
+    });
+
+    it('rejects a count that is not a number rather than printing it as one', () => {
+      // The contradictory-status half: `wc` answers, but the answer is not a
+      // number, so it cannot be believed as a count either way round.
+      const { dir, marker } = shim('wc', "printf 'abc\\n'\nexit 0\n");
+      const tmp = ownedTmp('assets-wc-nonnumeric');
+      const run = runSnippet(pathSnippet(), ['sourcemap', '20', emptyAssets()], {
+        path: dir,
+        tmp,
+        extraEnv: { P31_MARKER: marker },
+      });
+
+      expect(ran(marker)).toBe(1);
+      expect(run.status, `${run.stdout}${run.stderr}`).toBe(1);
+      expect(run.stdout).toBe('FAIL the count was not a number: abc\n');
+      expect(run.stdout).not.toContain('OK ');
+    });
+
+    it('control: a real source map is still a finding, and twenty-five still truncate', () => {
+      const one = join(fixtures, 'p31-assets-one');
+      mkdirSync(one, { recursive: true });
+      writeFileSync(join(one, 'app.js.map'), '{}');
+
+      const found = runSnippet(pathSnippet(), ['sourcemap', '20', one], { tmp: ownedTmp('assets-one') });
+      expect(found.status, found.stderr).toBe(0);
+      expect(lines(found.stdout)).toEqual(['OK 1', join(one, 'app.js.map')]);
+
+      const many = join(fixtures, 'p31-assets-many');
+      mkdirSync(many, { recursive: true });
+      for (let i = 0; i < 25; i++) writeFileSync(join(many, `chunk-${String(i).padStart(2, '0')}.js.map`), '{}');
+
+      const run = runSnippet(pathSnippet(), ['sourcemap', '20', many], { tmp: ownedTmp('assets-many') });
+      expect(run.status, run.stderr).toBe(0);
+      const out = lines(run.stdout);
+      expect(out[0]).toBe('OK 25');
+      expect(out).toHaveLength(21); // status line + exactly 20 paths
+    });
+  });
+
+  describe('the permission scan — the same count/head shape, P29', () => {
+    /** A synthetic tree with nothing unreadable in it: a genuine clean answer. */
+    function cleanRoot(): string {
+      const root = join(fixtures, 'p31-perm-clean');
+      mkdirSync(join(root, 'dist'), { recursive: true });
+      writeFileSync(join(root, 'dist', 'server.sql'), 'select 1');
+      return root;
+    }
+
+    it('control: with no shim the permission scan is genuinely clean', () => {
+      const tmp = ownedTmp('perm-clean');
+      const run = runSnippet(permissionSnippet(), [cleanRoot()], { tmp });
+
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout).toBe('OK 0\n');
+      expect(readdirSync(tmp)).toEqual([]);
+    });
+
+    it('defect 1 (analogous): a head that exits 9 fails the permission scan', () => {
+      const { dir, marker } = shim('head', "printf 'p31: injected head failure\\n' >&2\nexit 9\n");
+      const tmp = ownedTmp('perm-head-fail');
+      const run = runSnippet(permissionSnippet(), [cleanRoot()], {
+        path: dir,
+        tmp,
+        extraEnv: { P31_MARKER: marker },
+      });
+
+      expect(ran(marker), 'the shim never ran, so this proves nothing about it').toBe(1);
+      expect(run.status, `${run.stdout}${run.stderr}`).toBe(1);
+      expect(run.stdout).toBe('FAIL head exited 9 while listing offenders\n');
+      expect(run.stderr).toContain('injected head failure');
+      expect(run.stdout).not.toContain('OK ');
+      expect(readdirSync(tmp)).toEqual([]);
+    });
+
+    it('defect 2 (analogous): a wc that prints 0 and exits 9 fails the permission scan', () => {
+      const { dir, marker } = shim('wc', "printf '0\\n'\nexit 9\n");
+      const tmp = ownedTmp('perm-wc-fail');
+      const run = runSnippet(permissionSnippet(), [cleanRoot()], {
+        path: dir,
+        tmp,
+        extraEnv: { P31_MARKER: marker },
+      });
+
+      expect(ran(marker), 'the shim never ran, so this proves nothing about it').toBe(1);
+      expect(run.status, `${run.stdout}${run.stderr}`).toBe(1);
+      expect(run.stdout).toBe('FAIL wc exited 9 while counting offenders\n');
+      expect(run.stdout).not.toContain('OK ');
+      expect(readdirSync(tmp)).toEqual([]);
+    });
+
+    it('control: an offender is still a finding, and twenty-five still truncate', () => {
+      const root = join(fixtures, 'p31-perm-offender');
+      mkdirSync(root, { recursive: true });
+      const bad = join(root, '001_users.sql');
+      writeFileSync(bad, 'select 1');
+      chmodSync(bad, 0o600); // owner-readable only: the other-read bit is what is checked
+
+      const found = runSnippet(permissionSnippet(), [root], { tmp: ownedTmp('perm-one') });
+      expect(found.status, found.stderr).toBe(0);
+      expect(lines(found.stdout)).toEqual(['OK 1', bad]);
+
+      const many = join(fixtures, 'p31-perm-many');
+      mkdirSync(many, { recursive: true });
+      for (let i = 0; i < 25; i++) {
+        const path = join(many, `unreadable-${String(i).padStart(2, '0')}.sql`);
+        writeFileSync(path, 'select 1');
+        chmodSync(path, 0o600);
+      }
+
+      const run = runSnippet(permissionSnippet(), [many], { tmp: ownedTmp('perm-many') });
+      expect(run.status, run.stderr).toBe(0);
+      const out = lines(run.stdout);
+      expect(out[0]).toBe('OK 25');
+      expect(out).toHaveLength(21);
+    });
   });
 });

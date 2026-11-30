@@ -63,6 +63,16 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || {
 # lines — the truncation happens after find has finished, on the file. stderr is
 # deliberately not discarded: the reason a scan failed is the message find printed.
 #
+# Finding `find` was only half of it. Everything *after* find — counting the
+# temp file, normalising the count, listing the first <limit> lines — was still
+# run for its output alone, and a command that produced the expected bytes and
+# then failed was indistinguishable from one that worked: `wc -l | tr` reports
+# only `tr`'s status, and `head` ran after the `OK` line with its status thrown
+# away. So each of those commands is now checked on its own, and the `OK`
+# verdict is not written until everything that produced it has succeeded. The
+# three outcomes stay as they were: ran and found nothing, ran and found
+# matches, did not run.
+#
 # `scan <name> <limit> <operand>` — one case per check, each carrying that check's
 # original root, expression, exclusions and device boundary verbatim.
 PATH_SCAN=$(cat <<'SCAN'
@@ -72,6 +82,8 @@ limit=${2:-20}
 operand=${3:-}
 rc=0
 total=''
+raw=''
+list=''
 
 # Which status this shell uses for "not on PATH" — dash answers 127 and bash 1,
 # so it is measured here rather than assumed: guessing either way would turn an
@@ -101,6 +113,32 @@ rooted() {
     printf 'FAIL find exited %s\n' "$rc"
     exit 1
   fi
+}
+
+# Turn wc's raw answer into a count the host can believe, or fail the scan.
+#
+# The old shape was `total=$(wc -l < "$tmp" | tr -d '[:space:]')`, and a command
+# substitution reports only the *last* command's status — so a `wc` that printed
+# `0` and exited 9 still left `total=0`, and the scan printed `OK 0` and exited 0.
+# The host had nothing to reject: this was P30's second demonstrated defect.
+# Each stage is now run and checked on its own, and the answer has to be a plain
+# number before it is used as one — a count that is not a number is a scan that
+# did not run, never a count of zero.
+#
+#   take_count <wc's raw output>    sets `total`, or prints FAIL and exits
+take_count() {
+  total=$(printf '%s' "$1" | tr -d '[:space:]')
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'FAIL tr exited %s while normalising the count\n' "$rc"
+    exit 1
+  fi
+  case "$total" in
+    ''|*[!0-9]*)
+      printf 'FAIL the count was not a number: %s\n' "$total"
+      exit 1
+      ;;
+  esac
 }
 
 case "$name" in
@@ -134,6 +172,15 @@ case "$name" in
         printf '%s\n' "$f"
       fi
     done > "$tmp"
+    # A listing that could not be written leaves the temp file empty, and an
+    # empty temp file counted as zero matches is a clean verdict — so the
+    # loop's own status is the difference between "no source map" and "the
+    # listing never happened".
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      printf 'FAIL listing %s failed with status %s\n' "$operand" "$rc"
+      exit 1
+    fi
     ;;
   crbytes)
     # `$( )` reports tr's own status, which the old `tr | wc -c` pipeline could
@@ -143,9 +190,22 @@ case "$name" in
       printf 'FAIL cannot read %s\n' "$operand"
       exit 1
     fi
-    total=$(printf '%s' "$cr" | wc -c | tr -d '[:space:]')
+    # Same treatment for the count: `printf | wc -c | tr` could only ever report
+    # `tr`. Note this count is *bytes* while the list below is exactly one path
+    # however many CR bytes there are, so it is deliberately not a line count —
+    # the host's consistency check only ever asks whether it is zero.
+    raw=$(printf '%s' "$cr" | wc -c)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      printf 'FAIL wc exited %s while counting CR bytes\n' "$rc"
+      exit 1
+    fi
+    take_count "$raw"
     if [ "$total" -gt 0 ]; then
-      printf '%s\n' "$operand" > "$tmp"
+      if ! printf '%s\n' "$operand" > "$tmp"; then
+        printf 'FAIL could not record the entrypoint path for the scan\n'
+        exit 1
+      fi
     fi
     ;;
   tool)
@@ -165,6 +225,12 @@ esac
 # `tool` and `compiler` are absence checks: they are the two scans whose clean
 # answer is a non-zero exit. `not_found` is that shell's own "not on PATH"
 # status; anything else means the probe itself failed, which is not an absence.
+# P31 inspected these two again and left them as they are: in the image's dash a
+# failed output redirection answers 2 while a genuine absence answers 127, so the
+# two are already separate, and the sentinel above makes the absence side
+# shell-specific rather than guessed. What is *not* covered, and is not claimed
+# to be: a probe that returned exactly this shell's "not on PATH" status for some
+# other reason would read as an absence.
 case "$name" in
   tool|compiler)
     if [ "$rc" -ne 0 ] && [ "$rc" -ne "$not_found" ]; then
@@ -174,11 +240,36 @@ case "$name" in
     ;;
 esac
 
+# The count and the listing. Both used to run for their output alone —
+# `total=$(wc -l < "$tmp" | tr -d ...)` took only `tr`'s status, and `head`
+# printed after `OK` with its status discarded — so a `wc` or `head` that failed
+# still produced `OK 0` and exit 0. Now every stage is checked and the verdict is
+# written last, so no operation whose failure could be hidden comes after a
+# success the host has already accepted.
 if [ -z "$total" ]; then
-  total=$(wc -l < "$tmp" | tr -d '[:space:]')
+  raw=$(wc -l < "$tmp")
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'FAIL wc exited %s while counting matches\n' "$rc"
+    exit 1
+  fi
+  take_count "$raw"
 fi
-printf 'OK %s\n' "$total"
-head -n "$limit" "$tmp"
+
+# The listing is built before the verdict, not after it, and it is bounded by
+# `limit` lines so holding it costs nothing. stderr still passes straight
+# through: a head that could not run says why, and the host records that reason.
+list=$(head -n "$limit" "$tmp")
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  printf 'FAIL head exited %s while listing matches\n' "$rc"
+  exit 1
+fi
+
+printf 'OK %s\n' "$total" || exit 1
+if [ -n "$list" ]; then
+  printf '%s\n' "$list"
+fi
 exit 0
 SCAN
 )
@@ -411,10 +502,18 @@ fi
 # what stops `head` from cutting find off with SIGPIPE after 20 lines — the truncation
 # happens after find has finished, on the file. stderr is deliberately not discarded:
 # the reason a scan failed is the message find printed.
+#
+# Counting and listing that temp file had the same shape as the sensitive-path scans'
+# and the same hole, so P31 gives them the same treatment: `$( ... | tr )` reports only
+# the last command's status, and `head` used to run after the `OK` line with its status
+# thrown away. Every stage is checked on its own and the verdict is written last.
 PERMISSION_SCAN=$(cat <<'SCAN'
 set -u
 root=${1:-/app}
 limit=20
+total=''
+raw=''
+list=''
 
 if ! tmp=$(mktemp); then
   printf 'FAIL could not create a temporary file for the scan\n'
@@ -434,9 +533,37 @@ if [ "$rc" -ne 0 ]; then
   exit 1
 fi
 
-total=$(wc -l < "$tmp" | tr -d '[:space:]')
-printf 'OK %s\n' "$total"
-head -n "$limit" "$tmp"
+raw=$(wc -l < "$tmp")
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  printf 'FAIL wc exited %s while counting offenders\n' "$rc"
+  exit 1
+fi
+
+total=$(printf '%s' "$raw" | tr -d '[:space:]')
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  printf 'FAIL tr exited %s while normalising the count\n' "$rc"
+  exit 1
+fi
+case "$total" in
+  ''|*[!0-9]*)
+    printf 'FAIL the offender count was not a number: %s\n' "$total"
+    exit 1
+    ;;
+esac
+
+list=$(head -n "$limit" "$tmp")
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  printf 'FAIL head exited %s while listing offenders\n' "$rc"
+  exit 1
+fi
+
+printf 'OK %s\n' "$total" || exit 1
+if [ -n "$list" ]; then
+  printf '%s\n' "$list"
+fi
 exit 0
 SCAN
 )
