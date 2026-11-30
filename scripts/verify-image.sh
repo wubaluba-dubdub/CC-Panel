@@ -143,13 +143,144 @@ fi
 #
 # Every other check here runs as root and would pass on that image, which is exactly
 # why this one does not: the probe runs as the unprivileged uid instead.
-panel_unreadable="$(docker run --rm --user 10001:10001 --entrypoint sh "$IMAGE" -c \
-  'find /app \( -type f ! -perm -004 \) -o \( -type d ! -perm -001 \) 2>/dev/null | head -20')"
-if [ -z "$panel_unreadable" ]; then
-  pass "every file under /app is readable and every directory traversable by uid 10001"
-else
-  fail "unreadable by uid 10001 (build-context modes were copied through): $panel_unreadable"
+#
+# It also used to be the one check here whose *failure* was silent. The old probe was
+# `find ... 2>/dev/null | head -20`, and a pipeline reports its last command's status —
+# so a `find` that could not run at all (no /app, no find, no permission to descend)
+# produced empty stdout, head exited 0, and the empty list was recorded as "every file
+# under /app is readable". Silence was being read as success.
+#
+# So the container now answers with a status line the host must read before it believes
+# anything, and the three outcomes stay distinct: the scan ran and found nothing, the
+# scan ran and found offenders, the scan did not run. A missing, unparsable or
+# contradictory status line is the third case, never the first.
+#
+# The scan half, handed to `sh -c` inside the image (POSIX sh — the image's /bin/sh is
+# dash). stdout carries exactly one status line first:
+#
+#   OK <total>   the scan completed; up to 20 offending paths follow it
+#   FAIL <why>   the scan itself failed; nothing after it is a verdict
+#
+# `find` writes into a container-owned temp file rather than into a pipe. That is what
+# makes its own exit status readable (a `find | head` pipeline would report head's) and
+# what stops `head` from cutting find off with SIGPIPE after 20 lines — the truncation
+# happens after find has finished, on the file. stderr is deliberately not discarded:
+# the reason a scan failed is the message find printed.
+PERMISSION_SCAN=$(cat <<'SCAN'
+set -u
+root=${1:-/app}
+limit=20
+
+if ! tmp=$(mktemp); then
+  printf 'FAIL could not create a temporary file for the scan\n'
+  exit 1
 fi
+trap 'rm -f "$tmp"' 0 1 2 3 15
+
+if [ ! -e "$root" ]; then
+  printf 'FAIL %s is not present in the image\n' "$root"
+  exit 1
+fi
+
+find "$root" \( -type f ! -perm -004 \) -o \( -type d ! -perm -001 \) > "$tmp"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  printf 'FAIL find exited %s\n' "$rc"
+  exit 1
+fi
+
+total=$(wc -l < "$tmp" | tr -d '[:space:]')
+printf 'OK %s\n' "$total"
+head -n "$limit" "$tmp"
+exit 0
+SCAN
+)
+
+# The host half: 0 = ran clean, 1 = ran and found offenders, 2 = did not run.
+# Exit status 2 covers a docker invocation that never produced a status line, a
+# container that died mid-scan, and a status line this script cannot believe.
+permission_scan() {
+  permission_paths=''
+  permission_error=''
+
+  scan_rc=0
+  scan_out="$(docker run --rm --user 10001:10001 --entrypoint sh "$IMAGE" -c \
+    "$PERMISSION_SCAN" scan /app)" || scan_rc=$?
+
+  if [ -z "$scan_out" ]; then
+    permission_error="docker run produced no scan status (exit $scan_rc)"
+    return 2
+  fi
+
+  scan_line=${scan_out%%$'\n'*}
+  if [ "$scan_line" = "$scan_out" ]; then
+    scan_paths=''
+  else
+    scan_paths=${scan_out#*$'\n'}
+  fi
+
+  case "$scan_line" in
+    FAIL\ *)
+      permission_error=${scan_line#FAIL }
+      return 2
+      ;;
+    OK\ *) ;;
+    *)
+      permission_error="unrecognisable scan status: $scan_line"
+      return 2
+      ;;
+  esac
+
+  if [ "$scan_rc" -ne 0 ]; then
+    permission_error="scan reported success but the container exited $scan_rc"
+    return 2
+  fi
+
+  permission_total=${scan_line#OK }
+  case "$permission_total" in
+    ''|*[!0-9]*)
+      permission_error="scan status carried a non-numeric offender count: '$permission_total'"
+      return 2
+      ;;
+  esac
+
+  if [ "$permission_total" -eq 0 ]; then
+    if [ -n "$scan_paths" ]; then
+      permission_error="scan reported 0 offenders but also reported paths"
+      return 2
+    fi
+    return 0
+  fi
+
+  if [ -z "$scan_paths" ]; then
+    permission_error="scan reported $permission_total offenders but reported no paths"
+    return 2
+  fi
+
+  permission_paths=$scan_paths
+  return 1
+}
+
+# The status is captured through `||` rather than read straight after the call: the
+# script itself runs under `set -uo pipefail` (no `-e`), but a non-zero return here must
+# record a failure rather than terminate the script before it does.
+scan_status=0
+permission_scan || scan_status=$?
+case "$scan_status" in
+  0)
+    pass "every file under /app is readable and every directory traversable by uid 10001"
+    ;;
+  1)
+    if [ "$permission_total" -gt 20 ]; then
+      fail "unreadable by uid 10001 (build-context modes were copied through): $permission_total offenders, first 20 shown: $permission_paths"
+    else
+      fail "unreadable by uid 10001 (build-context modes were copied through): $permission_total offender(s): $permission_paths"
+    fi
+    ;;
+  *)
+    fail "the /app permission scan did not run to completion: $permission_error"
+    ;;
+esac
 
 # ── The client bundle, new in M2.1 ────────────────────────────────────────────
 #
