@@ -842,9 +842,10 @@ describe('M2.4-P33 — disconnected: API surface and static source scan', () => 
     );
   });
 
-  it('no file under src/ imports the helper: it stays disconnected from routes, services and workflows', () => {
+  it('only the disconnected file-only planner imports the helper: no route, service or runtime entry point reaches either module', () => {
     const serverRoot = join(import.meta.dirname, '..', '..', 'src');
-    const offenders: string[] = [];
+    const helperImporters: string[] = [];
+    const planImporters: string[] = [];
 
     function walk(dir: string): void {
       for (const entry of readdirSync(dir)) {
@@ -853,15 +854,38 @@ describe('M2.4-P33 — disconnected: API surface and static source scan', () => 
           walk(full);
         } else if (entry.endsWith('.ts')) {
           const source = readFileSync(full, 'utf-8');
-          if (source.includes('import-entry-ancestor-conflict')) {
-            offenders.push(relative(serverRoot, full));
-          }
+          const rel = relative(serverRoot, full);
+          if (source.includes('import-entry-ancestor-conflict')) helperImporters.push(rel);
+          if (source.includes('import-plan-foundation')) planImporters.push(rel);
         }
       }
     }
 
     walk(serverRoot);
-    expect(offenders).toEqual([]);
+
+    // M2.4-P34 added exactly ONE legitimate edge: the disconnected, opt-in
+    // file-only planner composes this helper. That single utility file is the
+    // whole allowance — the assertion is an exact list, so a second importer,
+    // or an importer anywhere else under src/, fails here.
+    expect(helperImporters).toEqual(['server/utils/import-plan-foundation.ts']);
+
+    // Nothing at all imports the planner itself, so no runtime entry point,
+    // route, service or CLI command can reach the planner, and through it the
+    // helper. Both disconnection properties are asserted rather than inferred
+    // from a scan that only looked for one of them.
+    expect(planImporters).toEqual([]);
+    const runtimeEntrypoints = new Set([
+      'server/routes/',
+      'server/services/',
+      'server/cli/',
+      'server/app.ts',
+      'server/index.ts',
+      'client/',
+    ]);
+    const reachable = [...helperImporters, ...planImporters].filter((rel) =>
+      [...runtimeEntrypoints].some((prefix) => rel.startsWith(prefix)),
+    );
+    expect(reachable).toEqual([]);
   });
 
   it('the helper module itself imports only the two existing utils modules', () => {
