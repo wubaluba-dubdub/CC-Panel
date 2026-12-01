@@ -695,20 +695,32 @@ crypto probe nor unrelated upload tests are a prerequisite of the next step.
   (`d61ce19ea008a99750d74e3c74aea4cf38b4145a`) rejects `a`+`a/b` in either order by exact,
   case-sensitive, component-boundary matching; `buildFileOnlyImportPlanFoundation`
   (`e826beb26e25d778a80d0d13251c6aca57e3f62f`) is a separate opt-in planner composing it. The
-  old planner and all runtime workflows are unchanged; neither planner is a real import. Both
-  assume plain, stable, already-validated records snapshotted once; no Unicode/case-fold,
-  symlink, race or containment safety follows.
+  old planner and all runtime workflows are unchanged; neither planner is a real import. The
+  two treat caller records differently: the standalone P33 helper validates its input itself —
+  phase 1 runs the existing metadata check over the caller's array, phase 2 re-validates each
+  path immediately before indexing — and then **rereads those caller-owned records** across its
+  two passes; it snapshots nothing. The
+  opt-in P34 file-only planner is what snapshots: `snapshotFileOnlyEntries` copies each
+  entry's `path` and `declaredBytes` into plain objects (at most `maxEntries + 1` records)
+  before invoking the helper, so both passes compare pinned values; only those two fields are
+  pinned, while the project `uuid`, the `entries` array and the limits object are still read
+  repeatedly by pre-existing planner logic. What the two share is a **plain, stable,
+  decoded-input** assumption (the documented contract of both planners), not a snapshot: no
+  adversarial-JS-object safety is claimed, and no Unicode/case-fold, symlink, race or
+  containment safety follows.
 
 ### H.2 Assessment
 
 | Option | Why it cannot be named |
 |---|---|
 | ZIP + yauzl 3.4.0 | Only candidate with executed Node evidence (§3.3 answered, seekable-stage caveat), but one §3.2 rejection (a per-entry multi-disk claim) is unobservable through the public API and a custom parser is off the table; the H.1 conflict; ZIP64-over-cap unexercised; R1/R2/R3/R5/R7 need a manifest layer that does not exist |
-| TAR-style | Uncompressed avoids §7.2 ratio checks (§5.5's conditional fallback), but no Node reader evidence at all; P31's four readers disagreed on all six R8 rejections; §3.2 chose ZIP-only to avoid exactly that |
+| TAR-style | Uncompressed avoids §7.2 ratio checks (§5.5's conditional fallback), but no Node reader evidence at all; P31's case H ran **four configurations, not four Node TAR readers** — Python `tarfile` under its default/trusted filter, Python `tarfile` with `filter='data'`, GNU tar 1.35 and BusyBox tar — and showed *divergence* (symlink, hardlink and fifo kept by some configurations and refused by others; setuid mode kept by trusted Python and stripped by the other three; directory modes 0700/0775/0755), while no device node was extracted by any of them (mknod refused for that uid, so that row shows no policy refusal at all) and no demonstrated disagreement on **every individual** R8 requirement was established; §3.2 chose ZIP-only to avoid exactly that per-reader divergence |
 | manifest + objects | No dependency and cannot express links/devices, but §G.2 says the format is "not designed here", serialization is unpinned, and `JSON.parse` misses duplicate keys (P31) |
 
-No candidate meets the current contract with available evidence: BLOCKED — not a tie, not a
-count-based ranking.
+No candidate is *shown* to meet the current contract with available evidence — and that is an
+absence of evidence, not a demonstration that no format can meet it: whether any candidate can
+is **not established on current evidence**. DECISION BLOCKED stands — not a tie, not a
+count-based ranking; R8 and authoritative policy are unchanged.
 
 ### H.3 Proposed requirements (PROPOSED; none implemented)
 
@@ -758,14 +770,17 @@ count-based ranking.
 
 ### H.5 One next synthetic slice (not started here)
 
-The smallest experiment resolving the highest-impact blocker — missing Node evidence for TAR,
-required by §G.2 step 3: **one isolated probe of a single Node tar reader against the six R8
+One next evidence-gathering slice for the missing Node TAR evidence (§G.2 step 3) — an
+experiment that can **inform** the TAR row of H.2 but does not resolve the decision:
+**one isolated probe of a single Node tar reader against the six R8
 entry-type rejections.** Input: byte-built ustar/pax fixtures (symlink, hardlink, device, fifo,
 directory, setuid/mode) plus a regular-file control, outside the repository. Output: a per-type
 reject/accept table with independently computed expectations and that reader's §3.3 answers.
 Tests: one assertion per type plus the control, caps enforced before any payload read, audit
 and source size recorded. Constraints: no repository change, no pinned dependency, no real
-data, no §5.7 edit. Not started here.
+data, no §5.7 edit. Even a successful probe cannot by itself resolve the separate ZIP §3.2
+policy/metadata conflicts (H.4 items 2 and 4), the manifest specification (H.4 item 1), the
+age/CCPX relationship (H.4 item 6) or the security gate. Not started here.
 
 ---
 
