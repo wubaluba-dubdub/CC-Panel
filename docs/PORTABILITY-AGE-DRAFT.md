@@ -666,6 +666,107 @@ crypto probe nor unrelated upload tests are a prerequisite of the next step.
 - **No deployment acceptance has occurred**, and this task changed no platform
   configuration.
 
+## H. P35 — inner-container decision and draft contract
+
+> **P35-BLOCKED — DECISION BLOCKED.** One evidence-based decision attempt and its minimum
+> contract; not a selection or approval. §5.7 and all existing
+> blockers are untouched; nothing is pinned. Evidence read at HEAD
+> `e826beb26e25d778a80d0d13251c6aca57e3f62f`; fixtures synthetic.
+
+### H.1 Facts
+
+- **Evidence base (hashes re-verified).** P31's probe (`a242b5d7…f77`) left the container
+  OPEN: ZIP+manifest needs 19 self-implemented rejections, manifest+objects 13, TAR-style 19 —
+  counts, not safety rankings. P32 executed yauzl 3.4.0 in isolation
+  (130 PASS/0 FAIL/20 GAP; audit 0 vulnerabilities at one instant; source read): no CRC-32
+  verification, no automatic local/central agreement, malformed payloads returned, per-entry
+  disk-start not exposed, no non-seekable API (a seekable stage is required). ZIP64-over-cap,
+  top-directory normalisation and §7.2 limits were never exercised.
+- **Existing-document conflict, delimited here.** `IMPORT.md` §3.2 says "never read a ZIP
+  entry's external attributes" yet also requires reporting which entries claimed executability,
+  while R8 requires rejecting special types and unsupported metadata. Ignoring attributes or
+  always writing a regular file does not demonstrate rejection. ZIP carries special-type
+  claims: mode bits, the directory suffix, and possibly type-carrying extra fields (not
+  probed). Resolving it needs a §3.2 decision this task does not make.
+- **CCPX vs age.** §G.1's age stream wraps a new logical payload and does not nest CCPX v1;
+  CCPX v1 remains §5.7 and `PORTABILITY-PROTOCOL-DRAFT.md`, gated. Their relationship is an
+  unfinished project decision (§G.1) — **unclear, recorded as such**.
+- **P33/P34 (local commits).** `checkImportEntryAncestorConflicts`
+  (`d61ce19ea008a99750d74e3c74aea4cf38b4145a`) rejects `a`+`a/b` in either order by exact,
+  case-sensitive, component-boundary matching; `buildFileOnlyImportPlanFoundation`
+  (`e826beb26e25d778a80d0d13251c6aca57e3f62f`) is a separate opt-in planner composing it. The
+  old planner and all runtime workflows are unchanged; neither planner is a real import. Both
+  assume plain, stable, already-validated records snapshotted once; no Unicode/case-fold,
+  symlink, race or containment safety follows.
+
+### H.2 Assessment
+
+| Option | Why it cannot be named |
+|---|---|
+| ZIP + yauzl 3.4.0 | Only candidate with executed Node evidence (§3.3 answered, seekable-stage caveat), but one §3.2 rejection (a per-entry multi-disk claim) is unobservable through the public API and a custom parser is off the table; the H.1 conflict; ZIP64-over-cap unexercised; R1/R2/R3/R5/R7 need a manifest layer that does not exist |
+| TAR-style | Uncompressed avoids §7.2 ratio checks (§5.5's conditional fallback), but no Node reader evidence at all; P31's four readers disagreed on all six R8 rejections; §3.2 chose ZIP-only to avoid exactly that |
+| manifest + objects | No dependency and cannot express links/devices, but §G.2 says the format is "not designed here", serialization is unpinned, and `JSON.parse` misses duplicate keys (P31) |
+
+No candidate meets the current contract with available evidence: BLOCKED — not a tie, not a
+count-based ranking.
+
+### H.3 Proposed requirements (PROPOSED; none implemented)
+
+- **Scope and secret exclusions.** In scope: §2's transfers — global/per-project
+  `settings.json`, provider credentials, Telegram config, project identity/metadata, git
+  remote, opt-in workspace files; conversation history off by default. Never exported: admin
+  credentials, TOTP secret, recovery codes, sessions, base path, `PANEL_MASTER_KEY`, hook
+  tokens/secrets, the audit log (one `import.applied` row).
+- **Keys.** PROPOSED: source decrypts; destination re-encrypts under its OWN master key with
+  the v2 AAD scope after full authentication and validation; source ciphertext is never
+  copied. Not existing behaviour.
+- **Ordering.** The proposed age outer stream (unimplemented, unreviewed) authenticates first;
+  only then is the inner container parsed from authenticated plaintext. Nothing is trusted,
+  published or applied before full age authentication AND validation — yet authenticated
+  prefixes may already be in private staging and final corruption can still occur at the end.
+- **Contract points.** Format id/version inside the authenticated plaintext, unknown/future
+  rejected first (R1); bounded manifest read, duplicate-key rejection, fixed unknown-field
+  policy, pinned serialization (R2; serialization/framing **BLOCKED**, §5.7 items 1 and 3
+  reappear); strict entry↔object mapping — exactly one object per manifest entry and vice
+  versa, missing/extra/duplicate rejected (R5 — object↔manifest matching still a gap); every
+  logical path through `validateImportEntryPath` with ancestor-vs-file via P33/P34 (R4);
+  **case-fold/collision policy UNRESOLVED** — P31 saw a case-fold collision accepted; P33 folds
+  nothing; decide per target filesystem before any write; **special types and unsupported
+  metadata rejected, never merely ignored** (H.1).
+- **Budgets.** Caller-supplied and trusted-side only: incoming bytes, actual decoded bytes,
+  entries, path bytes (`PATH_LIMITS`), manifest bytes (BLOCKED with R2), staging; declared vs
+  actual, overrun a hard abort (§7.2); `ImportBudget` covers three categories. No production
+  limit or free-space floor here: `.railway/railway.ts` declares `sizeMB: 500` (current
+  file; live size unverified) and §7.2's proposed 512 MiB floor is a CCPX-PROPOSAL — both
+  remain §G.6's OPEN sizing question. Railway resources are unchanged.
+- **Staging and lifecycle.** Confidential staging (ZIP needs a seekable copy — P32 F2),
+  permissions, quota, retention, crash cleanup: **OPEN**. Source snapshot consistency:
+  **OPEN** — `npm run backup` covers `panel.db` only, not workspaces; size/hash TOCTOU
+  unaddressed. Skip-existing exists only as the planner's `skip_existing` status; import policy
+  **OPEN**. Integrity: per-object digest (R7) and truncation detection are gaps beside age
+  authentication. Failure/crash: no atomicity claim (§D.3 OPEN).
+
+### H.4 Unresolved decisions (BLOCKED/OPEN)
+
+1. Manifest serialization, framing and format-id placement (§5.7 items 1–3 reappear) — BLOCKED.
+2. §3.2 never-read vs executable-report vs R8-reject — a decision on §3.2 is required; delimited, not resolved.
+3. Case-fold/collision policy — OPEN.
+4. §3.2 row 4 multi-disk scope: per-entry disk-start unobservable in yauzl 3.4.0; no custom parser — OPEN.
+5. Unexercised: ZIP64-over-cap, top-directory normalisation; §7.2 limits untested.
+6. Staging confidentiality/sizing; CCPX↔age relationship — OPEN/unclear (§G.1, §G.6).
+7. No independent review exists or was requested; §5.7 stays a DRAFT BLOCKER.
+
+### H.5 One next synthetic slice (not started here)
+
+The smallest experiment resolving the highest-impact blocker — missing Node evidence for TAR,
+required by §G.2 step 3: **one isolated probe of a single Node tar reader against the six R8
+entry-type rejections.** Input: byte-built ustar/pax fixtures (symlink, hardlink, device, fifo,
+directory, setuid/mode) plus a regular-file control, outside the repository. Output: a per-type
+reject/accept table with independently computed expectations and that reader's §3.3 answers.
+Tests: one assertion per type plus the control, caps enforced before any payload read, audit
+and source size recorded. Constraints: no repository change, no pinned dependency, no real
+data, no §5.7 edit. Not started here.
+
 ---
 
 *End of draft. DRAFT — UNREVIEWED — NOT IMPLEMENTATION-READY. Not an amendment to any
