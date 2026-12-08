@@ -153,6 +153,30 @@ export class SecretsRepository {
   }
 
   /**
+   * Inserts a secret only when its `(scope, name)` pair is absent.
+   *
+   * The single targeted statement makes SQLite's `UNIQUE (scope, name)` constraint the
+   * arbiter, so no read-then-write race can overwrite an existing row. A conflict leaves
+   * the row untouched and returns false; every other failure propagates. When called
+   * inside a caller-owned transaction, the statement joins that transaction.
+   */
+  insertIfAbsent(scope: string, name: string, value: string | SecretString): boolean {
+    const plaintext = value instanceof SecretString ? value.reveal() : value;
+    const payload = encrypt(plaintext, this.#writeAad(scope, name), WRITE_VERSION);
+    const now = isoNow(this.#clock);
+
+    const result = this.#db
+      .prepare(
+        `INSERT INTO secrets (scope, name, payload, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(scope, name) DO NOTHING`,
+      )
+      .run(scope, name, payload, now, now);
+
+    return result.changes === 1;
+  }
+
+  /**
    * The decrypted secret, or `null` when there is no such row.
    *
    * A row that exists but will not decrypt throws instead of returning `null`:
